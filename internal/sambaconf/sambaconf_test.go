@@ -215,3 +215,16 @@ func TestTestparm(t *testing.T) {
 		t.Errorf("missing binary should be a plain error: %v", err)
 	}
 }
+
+func TestCheckShareName(t *testing.T) {
+	for _, ok := range []string{"media", "Family Photos", "backup-2026", "Vidéos"} {
+		if err := CheckShareName(ok); err != nil {
+			t.Errorf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", " lead", "a/b", "x]", "global", "Print$", strings.Repeat("a", 81), "pct%U"} {
+		if CheckShareName(bad) == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}

@@ -6,10 +6,16 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/LooseCannon0/sharemaster/internal/changes"
+	"github.com/LooseCannon0/sharemaster/internal/devdata"
 	"github.com/LooseCannon0/sharemaster/internal/platform"
+	"github.com/LooseCannon0/sharemaster/internal/sambaconf"
+	"github.com/LooseCannon0/sharemaster/internal/sysops"
 	"github.com/LooseCannon0/sharemaster/internal/tui"
 )
 
@@ -43,10 +49,50 @@ func main() {
 		os.Exit(1)
 	}
 
-	if _, err := tea.NewProgram(tui.New(env)).Run(); err != nil {
+	devDir, err := wireSystem(&env)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "sharemaster:", err)
 		os.Exit(1)
 	}
+
+	_, runErr := tea.NewProgram(tui.New(env)).Run()
+	if devDir != "" {
+		fmt.Fprintln(os.Stderr, "sharemaster: dev mode files are in", devDir)
+	}
+	if runErr != nil {
+		fmt.Fprintln(os.Stderr, "sharemaster:", runErr)
+		os.Exit(1)
+	}
+}
+
+// wireSystem connects the app to the real system, or in dev mode to stock
+// sample files in a temp folder with every command recorded instead of run.
+// It returns the dev mode folder ("" otherwise).
+func wireSystem(env *tui.Env) (devDir string, err error) {
+	env.PathExists = func(p string) bool { _, err := os.Stat(p); return err == nil }
+	env.Changes = changes.Env{
+		Paths:    changes.DefaultPaths(),
+		Run:      sysops.Exec{},
+		Testparm: sambaconf.Testparm,
+		Now:      time.Now,
+	}
+	if !env.DevMode {
+		return "", nil
+	}
+	devDir, err = os.MkdirTemp("", "sharemaster-dev-")
+	if err != nil {
+		return "", err
+	}
+	etc, err := devdata.Install(devDir)
+	if err != nil {
+		return "", err
+	}
+	env.Changes.Paths = changes.PathsUnder(etc)
+	env.Changes.Run = &sysops.Recorder{}
+	if _, err := exec.LookPath(sambaconf.TestparmBin); err != nil {
+		env.Changes.Testparm = nil // no Samba on this machine: skip that check
+	}
+	return devDir, nil
 }
 
 // checkEnvironment refuses to start on unsupported distros or without root,

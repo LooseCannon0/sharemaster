@@ -33,22 +33,29 @@ import (
 
 // Paths are the config files sharemaster manages.
 type Paths struct {
-	SmbConf string
-	Exports string
-	NFSConf string
+	SmbConf    string
+	Exports    string
+	ExportsDir string // read-only: /etc/exports.d
+	NFSConf    string
 }
 
 // DefaultPaths are the real system files.
 func DefaultPaths() Paths {
-	return Paths{SmbConf: sambaconf.DefaultPath, Exports: exports.DefaultPath, NFSConf: nfsconf.DefaultPath}
+	return Paths{
+		SmbConf:    sambaconf.DefaultPath,
+		Exports:    exports.DefaultPath,
+		ExportsDir: exports.DefaultDir,
+		NFSConf:    nfsconf.DefaultPath,
+	}
 }
 
 // PathsUnder returns the same layout below a different /etc (dev mode).
 func PathsUnder(etc string) Paths {
 	return Paths{
-		SmbConf: filepath.Join(etc, "samba", "smb.conf"),
-		Exports: filepath.Join(etc, "exports"),
-		NFSConf: filepath.Join(etc, "nfs.conf"),
+		SmbConf:    filepath.Join(etc, "samba", "smb.conf"),
+		Exports:    filepath.Join(etc, "exports"),
+		ExportsDir: filepath.Join(etc, "exports.d"),
+		NFSConf:    filepath.Join(etc, "nfs.conf"),
 	}
 }
 
@@ -138,14 +145,13 @@ type FileChange struct {
 
 // Plan is what Apply will do, for the preview screen.
 type Plan struct {
-	Files         []FileChange
-	Before        []sysops.Action
-	After         []sysops.Action
-	Problems      []string // anything here blocks Apply
-	ReloadSamba   bool
-	RestartNFS    bool // nfs.conf changed: restart nfs-server and rpc-statd
-	ReexportNFS   bool
-	configsBefore *Configs
+	Files       []FileChange
+	Before      []sysops.Action
+	After       []sysops.Action
+	Problems    []string // anything here blocks Apply
+	ReloadSamba bool
+	RestartNFS  bool // nfs.conf changed: restart nfs-server and rpc-statd
+	ReexportNFS bool
 }
 
 // Commands that make changes take effect.
@@ -155,25 +161,36 @@ var (
 	cmdReexport    = []string{"exportfs", "-ra"}
 )
 
+// Replay loads the live files twice and applies every queued edit to the
+// second copy. Edits that fail are reported as problems and skipped. Screens
+// use cand to show what the system will look like after Apply.
+func Replay(q *Queue, p Paths) (live, cand *Configs, problems []string, err error) {
+	if live, err = LoadConfigs(p); err != nil {
+		return nil, nil, nil, err
+	}
+	if cand, err = LoadConfigs(p); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, c := range q.items {
+		if c.Edit == nil {
+			continue
+		}
+		if err := c.Edit(cand); err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", c.Summary, err))
+		}
+	}
+	return live, cand, problems, nil
+}
+
 // BuildPlan replays the queue on fresh copies of the live files and checks
 // the result. It never modifies the system.
 func BuildPlan(q *Queue, env Env) (*Plan, error) {
-	live, err := LoadConfigs(env.Paths)
+	live, cand, problems, err := Replay(q, env.Paths)
 	if err != nil {
 		return nil, err
 	}
-	cand, err := LoadConfigs(env.Paths)
-	if err != nil {
-		return nil, err
-	}
-	plan := &Plan{configsBefore: live}
-
+	plan := &Plan{Problems: problems}
 	for _, c := range q.items {
-		if c.Edit != nil {
-			if err := c.Edit(cand); err != nil {
-				plan.Problems = append(plan.Problems, fmt.Sprintf("%s: %v", c.Summary, err))
-			}
-		}
 		for _, a := range c.Actions {
 			if a.Phase() == sysops.Before {
 				plan.Before = append(plan.Before, a)

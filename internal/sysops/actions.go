@@ -79,7 +79,7 @@ func (a MakeDir) Describe() string {
 func (MakeDir) Phase() Phase { return Before }
 
 func (a MakeDir) Run(r Runner) error {
-	if err := a.check(); err != nil {
+	if err := a.Check(); err != nil {
 		return err
 	}
 	if _, err := r.Run("", "mkdir", "-p", "--", a.Path); err != nil {
@@ -102,7 +102,8 @@ func (a MakeDir) Run(r Runner) error {
 	return nil
 }
 
-func (a MakeDir) check() error {
+// Check validates the fields without touching the system.
+func (a MakeDir) Check() error {
 	if len(a.Path) == 0 || a.Path[0] != '/' {
 		return fmt.Errorf("folder path %q must be absolute", a.Path)
 	}

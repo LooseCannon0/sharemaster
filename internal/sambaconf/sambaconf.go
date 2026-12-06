@@ -127,6 +127,9 @@ func (c *Config) GlobalValue(key string) (string, bool) { return c.doc.Get("glob
 // SetGlobal sets one [global] parameter (used by the hardening review).
 func (c *Config) SetGlobal(key, value string) { c.doc.Set("global", key, value) }
 
+// Params returns a section's parameters as written, in file order.
+func (c *Config) Params(section string) []ini.Param { return c.doc.Params(section) }
+
 // Shares returns every section except [global], in file order.
 func (c *Config) Shares() []Share {
 	var out []Share
@@ -303,4 +306,27 @@ func FormatBool(b bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+// CheckShareName reports why name cannot be used as a share name, or nil.
+// Windows limits share names to 80 characters and forbids these characters.
+func CheckShareName(name string) error {
+	switch {
+	case strings.TrimSpace(name) == "":
+		return fmt.Errorf("share name is required")
+	case strings.TrimSpace(name) != name:
+		return fmt.Errorf("share name must not start or end with a space")
+	case len([]rune(name)) > 80:
+		return fmt.Errorf("share name must be at most 80 characters")
+	case strings.ContainsAny(name, `[]\/:*?"<>|;,=+%`):
+		return fmt.Errorf(`share name must not contain any of [ ] \ / : * ? " < > | ; , = + %%`)
+	case IsSystemSection(name):
+		return fmt.Errorf("%q is reserved by Samba", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("share name contains a control character")
+		}
+	}
+	return nil
 }

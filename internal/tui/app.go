@@ -3,26 +3,33 @@
 // Keyboard model (no letter hotkeys, so typing can never trigger an action):
 //
 //	arrows        move within the focused area
-//	Tab/Shift+Tab move between areas (tab bar → content → Apply)
+//	Tab/Shift+Tab move between areas (tab bar → content → Apply), or
+//	              between fields in a form
 //	Enter/Space   activate
 //	Esc           go back
 //	Ctrl+C        quit (asks first if changes are pending)
 package tui
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+
+	"github.com/LooseCannon0/sharemaster/internal/changes"
 )
 
-// Env describes the environment the app runs in. It is shown in the header
-// and on the Overview tab.
+// Env describes the environment the app runs in.
 type Env struct {
 	DistroLabel string // e.g. "Ubuntu 24.04"
-	DevMode     bool   // SHAREMASTER_DEV=1: distro/root checks skipped
+	DevMode     bool   // SHAREMASTER_DEV=1: distro/root checks skipped, commands recorded
 	Version     string
+	Changes     changes.Env
+	// PathExists reports whether a share folder exists. nil means "assume
+	// it does" (no folder step).
+	PathExists func(string) bool
 }
 
 // Minimum usable terminal size.
@@ -40,6 +47,14 @@ const (
 	areaContent
 	areaApply
 	numAreas
+)
+
+type page int
+
+const (
+	pageMain page = iota
+	pageForm
+	pageApply
 )
 
 type tabID int
@@ -61,20 +76,34 @@ var tabNames = [numTabs]string{
 
 // Model is the root Bubble Tea model.
 type Model struct {
-	env     Env
-	width   int
-	height  int
-	tab     tabID
-	focus   area
-	pending int    // number of queued changes (the change queue arrives in milestone 4)
-	flash   string // one-off message shown in the footer until the next key press
-	modal   *confirm
-	quit    bool
+	env    Env
+	width  int
+	height int
+	tab    tabID
+	focus  area
+	page   page
+	flash  string // one-off message shown in the footer until the next key press
+	modal  *confirm
+	quit   bool
+
+	q    *changes.Queue
+	data *snapshot
+	nfs  listState
+	smb  listState
+
+	form          *form
+	formCtx       formCtx
+	formStack     []formFrame
+	pendingFolder *pendingSave
+
+	apply *applyView
 }
 
-// New creates the root model.
+// New creates the root model and loads the config files.
 func New(env Env) Model {
-	return Model{env: env}
+	m := Model{env: env, q: &changes.Queue{}}
+	m.reload()
+	return m
 }
 
 // Init implements tea.Model.
@@ -82,49 +111,65 @@ func (m Model) Init() tea.Cmd { return nil }
 
 // Update implements tea.Model.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	cmd := m.update(msg)
+	return m, cmd
+}
+
+func (m *Model) update(msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		return m, nil
+	case applyDoneMsg:
+		m.applyDone(msg)
 	case tea.KeyPressMsg:
-		return m.handleKey(msg.String())
+		return m.handleKey(msg)
 	}
-	return m, nil
+	return nil
 }
 
-func (m Model) handleKey(key string) (tea.Model, tea.Cmd) {
+func (m *Model) pending() int { return m.q.Len() }
+
+func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
+	key := msg.String()
 	m.flash = ""
 
 	if key == "ctrl+c" {
 		// A second Ctrl+C while the quit dialog is open quits for real.
-		if m.pending == 0 || (m.modal != nil && m.modal.kind == modalQuit) {
+		if m.pending() == 0 || (m.modal != nil && m.modal.isQuit) {
 			m.quit = true
-			return m, tea.Quit
+			return tea.Quit
 		}
-		m.modal = newQuitConfirm(m.pending)
-		return m, nil
+		m.modal = newQuitConfirm(m.pending())
+		return nil
 	}
 
 	if m.modal != nil {
 		done, yes := m.modal.handleKey(key)
 		if !done {
-			return m, nil
+			return nil
 		}
-		kind := m.modal.kind
+		c := m.modal
 		m.modal = nil
-		if yes {
-			return m.onConfirm(kind)
+		if yes && c.action != nil {
+			return c.action(m)
 		}
-		return m, nil
+		return nil
+	}
+
+	switch m.page {
+	case pageForm:
+		return m.formKey(msg)
+	case pageApply:
+		return m.applyKey(key)
 	}
 
 	switch key {
 	case "tab":
 		m.focus = (m.focus + 1) % numAreas
-		return m, nil
+		return nil
 	case "shift+tab":
 		m.focus = (m.focus + numAreas - 1) % numAreas
-		return m, nil
+		return nil
 	}
 
 	switch m.focus {
@@ -140,27 +185,23 @@ func (m Model) handleKey(key string) (tea.Model, tea.Cmd) {
 	case areaContent:
 		if key == "esc" {
 			m.focus = areaTabs
+			return nil
+		}
+		switch m.tab {
+		case tabNFS:
+			return m.nfsKey(key)
+		case tabSambaShares:
+			return m.smbKey(key)
 		}
 	case areaApply:
 		switch key {
 		case "enter", "space":
-			if m.pending == 0 {
-				m.flash = "Nothing to apply"
-			}
+			m.openApply()
 		case "esc":
 			m.focus = areaTabs
 		}
 	}
-	return m, nil
-}
-
-func (m Model) onConfirm(kind modalKind) (tea.Model, tea.Cmd) {
-	switch kind {
-	case modalQuit:
-		m.quit = true
-		return m, tea.Quit
-	}
-	return m, nil
+	return nil
 }
 
 // View implements tea.Model.
@@ -172,11 +213,8 @@ func (m Model) View() tea.View {
 }
 
 func (m Model) render() string {
-	if m.quit {
+	if m.quit || m.width == 0 {
 		return ""
-	}
-	if m.width == 0 {
-		return "" // size not known yet
 	}
 	if m.width < minWidth || m.height < minHeight {
 		msg := "Terminal too small.\nNeed at least " + strconv.Itoa(minWidth) + "x" + strconv.Itoa(minHeight) + "."
@@ -191,7 +229,7 @@ func (m Model) render() string {
 
 	screen := lipgloss.JoinVertical(lipgloss.Left, header, tabs, body, footer)
 	if m.modal != nil {
-		return overlayCenter(screen, m.modal.render(m.width), m.width, m.height)
+		return overlayCenter(screen, m.modal.render(m.width, m.height), m.width, m.height)
 	}
 	return screen
 }
@@ -202,14 +240,11 @@ func (m Model) renderHeader() string {
 		left += " " + styleDev.Render(" DEV MODE ")
 	}
 	btn := "[ Apply ]"
-	if m.focus == areaApply {
+	if m.focus == areaApply && m.page == pageMain {
 		btn = styleFocused.Render(btn)
 	}
-	right := "Pending: " + strconv.Itoa(m.pending) + " " + btn + " "
-	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right)
-	if gap < 1 {
-		gap = 1
-	}
+	right := "Pending: " + strconv.Itoa(m.q.Len()) + " " + btn + " "
+	gap := max(1, m.width-lipgloss.Width(left)-lipgloss.Width(right))
 	return styleHeader.Render(fitLine(left+strings.Repeat(" ", gap)+right, m.width))
 }
 
@@ -219,7 +254,7 @@ func (m Model) renderTabs() string {
 	for i := range numTabs {
 		label := " " + tabNames[i] + " "
 		switch {
-		case i == m.tab && m.focus == areaTabs:
+		case i == m.tab && m.focus == areaTabs && m.page == pageMain:
 			label = styleFocused.Render(label)
 		case i == m.tab:
 			label = styleActiveTab.Render(label)
@@ -244,8 +279,19 @@ func (m Model) renderBody(h int) string {
 	if showSide {
 		contentW -= sideWidth
 	}
+	innerW, innerH := contentW-4, h-2 // border and padding
 
-	content := panel(m.contentFor(m.tab), contentW, h, m.focus == areaContent)
+	var text string
+	focused := m.focus == areaContent || m.page != pageMain
+	switch m.page {
+	case pageForm:
+		text = m.form.render(innerW, innerH)
+	case pageApply:
+		text = m.renderApply(innerW, innerH)
+	default:
+		text = m.contentFor(m.tab, innerW, innerH)
+	}
+	content := panel(text, contentW, h, focused)
 	if !showSide {
 		return content
 	}
@@ -253,23 +299,19 @@ func (m Model) renderBody(h int) string {
 	return lipgloss.JoinHorizontal(lipgloss.Top, content, side)
 }
 
-func (m Model) contentFor(t tabID) string {
+func (m Model) contentFor(t tabID, w, h int) string {
+	focused := m.focus == areaContent
+	switch t {
+	case tabNFS:
+		return m.renderNFS(w, h, focused)
+	case tabSambaShares:
+		return m.renderSamba(w, h, focused)
+	}
 	title := styleTitle.Render(tabNames[t])
 	var body string
 	switch t {
 	case tabOverview:
-		mode := "normal"
-		if m.env.DevMode {
-			mode = "development (distro and root checks skipped)"
-		}
-		body = "System:   " + m.env.DistroLabel + "\n" +
-			"Version:  " + m.env.Version + "\n" +
-			"Mode:     " + mode + "\n\n" +
-			styleFaint.Render("Share and service summary arrives in later milestones.")
-	case tabNFS:
-		body = styleFaint.Render("NFS exports: view, create, edit and delete.\nComing in milestone 5.")
-	case tabSambaShares:
-		body = styleFaint.Render("Samba shares: view, create, edit and delete.\nComing in milestone 5.")
+		body = m.overview()
 	case tabSambaUsers:
 		body = styleFaint.Render("Samba users: add, set password, enable/disable, delete.\nComing in milestone 6.")
 	case tabServices:
@@ -282,6 +324,42 @@ func (m Model) contentFor(t tabID) string {
 	return title + "\n\n" + body
 }
 
+func (m Model) overview() string {
+	var b strings.Builder
+	b.WriteString("System:   " + m.env.DistroLabel + "\n")
+	b.WriteString("Version:  " + m.env.Version + "\n")
+	if m.env.DevMode {
+		b.WriteString("Mode:     development. Sample config files are in " +
+			filepath.Dir(m.env.Changes.Paths.Exports) + "; commands are recorded, not run.\n")
+	}
+	b.WriteString("\n")
+	if m.data.err != nil {
+		b.WriteString(styleError.Render("! Cannot read config files: " + m.data.err.Error()))
+		return b.String()
+	}
+	if m.nfsInstalled() {
+		b.WriteString("NFS exports:   " + strconv.Itoa(len(m.nfsRows())) + "\n")
+	} else {
+		b.WriteString("NFS server:    not installed\n")
+	}
+	if m.sambaInstalled() {
+		n := 0
+		for _, r := range m.smbRows() {
+			if !r.share.System {
+				n++
+			}
+		}
+		b.WriteString("Samba shares:  " + strconv.Itoa(n) + "\n")
+	} else {
+		b.WriteString("Samba:         not installed\n")
+	}
+	b.WriteString("Pending:       " + strconv.Itoa(m.q.Len()) + " change(s)\n")
+	for _, p := range m.data.problems {
+		b.WriteString("\n" + styleError.Render("! "+p))
+	}
+	return b.String()
+}
+
 func (m Model) sidePanel() string {
 	return styleTitle.Render("Status") + "\n\n" +
 		styleFaint.Render("Service, firewall and\nhardening status will\nappear here.")
@@ -289,16 +367,19 @@ func (m Model) sidePanel() string {
 
 func (m Model) renderFooter() string {
 	var help string
-	switch m.focus {
-	case areaTabs:
+	switch {
+	case m.modal != nil:
+		help = "←→ choose  Enter/Space confirm  Esc cancel"
+	case m.page == pageForm:
+		help = "↑↓/Tab move  ←→/Space change  Enter next/press  Esc cancel"
+	case m.page == pageApply:
+		help = "↑↓ select change  PgUp/PgDn scroll  ←→ choose button  Enter press  Esc back"
+	case m.focus == areaTabs:
 		help = "←→ switch tab  Enter/Space open  Tab next area  Ctrl+C quit"
-	case areaContent:
-		help = "↑↓ move  Tab next area  Esc back to tabs  Ctrl+C quit"
-	case areaApply:
-		help = "Enter/Space apply changes  Tab next area  Esc back  Ctrl+C quit"
-	}
-	if m.modal != nil {
-		help = "←→/Tab choose  Enter/Space confirm  Esc cancel"
+	case m.focus == areaContent:
+		help = "↑↓ select  ←→ choose button  Enter press  Tab next area  Esc back  Ctrl+C quit"
+	case m.focus == areaApply:
+		help = "Enter/Space review and apply  Tab next area  Esc back  Ctrl+C quit"
 	}
 	if m.flash != "" {
 		help = styleFlash.Render(m.flash) + "  " + help

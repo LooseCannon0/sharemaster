@@ -17,6 +17,11 @@ var (
 	styleFaint     = lipgloss.NewStyle().Faint(true)
 	styleFlash     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Yellow)
 	styleDev       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Black).Background(lipgloss.Yellow)
+	styleError     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Red)
+	styleWarn      = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
+	styleOK        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Green)
+	styleAdd       = lipgloss.NewStyle().Foreground(lipgloss.Green)
+	styleDel       = lipgloss.NewStyle().Foreground(lipgloss.Red)
 
 	styleBox = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).

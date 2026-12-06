@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/LooseCannon0/sharemaster/internal/accounts"
 	"github.com/LooseCannon0/sharemaster/internal/changes"
 	"github.com/LooseCannon0/sharemaster/internal/defaults"
 	"github.com/LooseCannon0/sharemaster/internal/ini"
@@ -142,22 +144,30 @@ func (m *Model) openShareForm(row *smbRow) {
 	if row != nil {
 		s, old, title = row.share, row.share.Name, "Edit Samba share ["+row.share.Name+"]"
 	}
+	account, many := m.shareAccount(s)
 	f := newForm(title,
 		textField("name", "Share name", s.Name, `What clients see, as in \\server\name. Up to 80 characters.`),
 		textField("path", "Folder", s.Path, "Absolute path of the folder to share, e.g. /srv/media."),
+		choiceField("who", "Who uses this", whoChoices, whoIndex(many),
+			"Specific users: each person signs in with their own account. "+
+				"Many devices: phones, TVs and computers all sign in with one shared account, which owns all files."),
+		textField("account", "Shared account", account,
+			"User name every device signs in with. Created at Apply if it does not exist; "+
+				"you set its password next if it has none.").showIf(isMany),
 		textField("comment", "Comment", s.Comment, "Optional description shown to clients."),
 		choiceField("access", "Access", []string{"read-write", "read-only"}, b2i(s.ReadOnly),
 			"With read-only, users in the write list (advanced) can still add and change files."),
 		toggleField("browseable", "Visible", s.Browseable, "Show the share when clients browse the server."),
-		toggleField("guest", "Guest access", s.GuestOK, "Allow access without a password. Anyone on the network gets in."),
+		toggleField("guest", "Guest access", s.GuestOK,
+			"Allow access without a password. Anyone on the network gets in. Windows 11 refuses guest shares by default.").showIf(notMany),
 		textField("valid", "Allowed users", s.ValidUsers,
-			"Users and @groups allowed to connect, separated by spaces, e.g. alice @family. Required unless guest access is on."),
+			"Users and @groups allowed to connect, separated by spaces, e.g. alice @family. Required unless guest access is on.").showIf(notMany),
 		textField("write", "Write list", s.WriteList,
 			"Users and @groups who may write even when Access is read-only.").adv(),
 		textField("cmask", "Create mask", s.CreateMask, "Highest permissions for new files, e.g. 0664.").adv(),
 		textField("dmask", "Directory mask", s.DirectoryMask, "Highest permissions for new folders, e.g. 2775.").adv(),
-		textField("fuser", "Force user", s.ForceUser, "Every connection acts as this Linux user. Usually empty.").adv(),
-		textField("fgroup", "Force group", s.ForceGroup, "Every connection acts with this Linux group. Usually empty.").adv(),
+		textField("fuser", "Force user", s.ForceUser, "Every connection acts as this Linux user. Usually empty.").adv().showIf(notMany),
+		textField("fgroup", "Force group", s.ForceGroup, "Every connection acts with this Linux group. Usually empty.").adv().showIf(notMany),
 		textField("extra", "Other parameters", formatExtra(s.Extra),
 			"Any other smb.conf share parameters as key = value, separated by ; e.g. veto files = /.DS_Store/").adv(),
 	).button("Save", "save").button("Cancel", "cancel")
@@ -165,12 +175,52 @@ func (m *Model) openShareForm(row *smbRow) {
 		f.button("Preset: "+p.Name, "preset:"+string(p.ID))
 	}
 	f.button("Show advanced", "advanced")
-	if s.WriteList != "" || len(s.Extra) > 0 || s.ForceUser != "" || s.ForceGroup != "" {
+	if s.WriteList != "" || len(s.Extra) > 0 || (!many && (s.ForceUser != "" || s.ForceGroup != "")) {
 		f.setAdvanced(true)
 		f.focus = 0
 		f.refocus()
 	}
 	m.openForm(f, formCtx{kind: formShare, oldKey: old})
+}
+
+// shareAccount returns the shared account of a share in "many devices" form:
+// no guests, every connection forced to a regular account that exists or is
+// pending, and only that account (plus write list entries) allowed in.
+// Otherwise it returns the default name.
+func (m *Model) shareAccount(s sambaconf.Share) (string, bool) {
+	name := s.ForceUser
+	if s.GuestOK || name == "" {
+		return defaultSharedAccount, false
+	}
+	if u, ok := m.data.accts.User(name); !ok || u.UID < accounts.MinID || u.UID > accounts.MaxID {
+		if _, ok := m.queuedUser(name); !ok {
+			return defaultSharedAccount, false
+		}
+	}
+	valid := strings.Fields(s.ValidUsers)
+	if !slices.Contains(valid, name) {
+		return defaultSharedAccount, false
+	}
+	writers := strings.Fields(s.WriteList)
+	for _, v := range valid {
+		if v != name && !slices.Contains(writers, v) {
+			return defaultSharedAccount, false
+		}
+	}
+	return name, true
+}
+
+// manyDevicesShare sets the fields "many devices" mode controls.
+func manyDevicesShare(s *sambaconf.Share, a *sharedAccount) {
+	s.GuestOK = false
+	s.ForceUser, s.ForceGroup = a.name, a.group
+	valid := []string{a.name}
+	for _, w := range strings.Fields(s.WriteList) {
+		if !slices.Contains(valid, w) {
+			valid = append(valid, w)
+		}
+	}
+	s.ValidUsers = strings.Join(valid, " ")
 }
 
 func formatExtra(ps []ini.Param) string {
@@ -227,9 +277,17 @@ func setShareForm(f *form, s sambaconf.Share) {
 func (m *Model) sharePreset(p defaults.Preset) {
 	cur, _ := shareFromForm(m.form)
 	next := defaults.Samba(p, cur)
+	many := isMany(m.form)
+	if many {
+		next.GuestOK = cur.GuestOK // not used by the shared account
+	}
 	d := shareFieldDiff(cur, next)
 	if p == defaults.Media && next.WriteList == "" {
-		d = append(d, [3]string{"Write list", "", "(still empty: set it under Advanced so someone can add files)"})
+		msg := "(still empty: set it under Advanced so someone can add files)"
+		if many {
+			msg = "(still empty: devices can only read. Add your own Samba user under Advanced to add files)"
+		}
+		d = append(d, [3]string{"Write list", "", msg})
 	}
 	m.offerPreset(p, describeChanges(d), func() {
 		setShareForm(m.form, next)
@@ -265,6 +323,15 @@ func (m *Model) saveShare() tea.Cmd {
 	if err != nil {
 		errs = append(errs, err.Error())
 	}
+	var acct *sharedAccount
+	if isMany(f) {
+		var err error
+		if acct, err = m.resolveAccount(f.text("account"), false); err != nil {
+			errs = append(errs, err.Error())
+		} else {
+			manyDevicesShare(&s, acct)
+		}
+	}
 	if err := sambaconf.CheckShareName(s.Name); err != nil {
 		errs = append(errs, err.Error())
 	}
@@ -276,7 +343,7 @@ func (m *Model) saveShare() tea.Cmd {
 	case filepath.Clean(s.Path) != s.Path:
 		errs = append(errs, "folder path is not clean; use "+filepath.Clean(s.Path))
 	}
-	if !s.GuestOK && s.ValidUsers == "" {
+	if acct == nil && !isMany(f) && !s.GuestOK && s.ValidUsers == "" {
 		errs = append(errs, "allowed users is required unless guest access is on")
 	}
 	for label, v := range map[string]string{"create mask": s.CreateMask, "directory mask": s.DirectoryMask} {
@@ -314,6 +381,8 @@ func (m *Model) saveShare() tea.Cmd {
 		},
 		folderHint: "Samba users need write permission on the folder: set Group to a group they are in " +
 			"(Mode 2775 lets the group write), or Owner to the user.",
+		account: acct,
+		samba:   true,
 	}
 	if s.GuestOK {
 		what := "read and change"

@@ -17,15 +17,17 @@ var Stock embed.FS
 // Release is the stock release dev mode uses.
 const Release = "2404"
 
-// Install copies the stock smb.conf, exports and nfs.conf for Release into
-// dir, laid out like the real system (dir/etc/samba/smb.conf, ...), and
-// returns dir/etc.
+// Install copies the stock smb.conf, exports, nfs.conf, passwd and group
+// (with Samba and the NFS server installed) for Release into dir, laid out
+// like the real system (dir/etc/samba/smb.conf, ...), and returns dir/etc.
 func Install(dir string) (etc string, err error) {
 	etc = filepath.Join(dir, "etc")
 	files := map[string]string{
 		"smb.conf": filepath.Join(etc, "samba", "smb.conf"),
 		"exports":  filepath.Join(etc, "exports"),
 		"nfs.conf": filepath.Join(etc, "nfs.conf"),
+		"passwd":   filepath.Join(etc, "passwd"),
+		"group":    filepath.Join(etc, "group"),
 	}
 	for name, dest := range files {
 		data, err := Stock.ReadFile("stock/" + name + ".ubuntu" + Release)

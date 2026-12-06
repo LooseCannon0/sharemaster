@@ -4,14 +4,17 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/LooseCannon0/sharemaster/internal/accounts"
 	"github.com/LooseCannon0/sharemaster/internal/changes"
 	"github.com/LooseCannon0/sharemaster/internal/defaults"
 	"github.com/LooseCannon0/sharemaster/internal/exports"
 	"github.com/LooseCannon0/sharemaster/internal/nfsconf"
+	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
 
 var nfsButtons = []string{"New export", "Edit", "Delete", "NFS versions"}
@@ -180,19 +183,26 @@ func (m *Model) openExportForm(row *nfsRow) {
 	if row != nil {
 		s, old, title = row.simple, row.export.Path, "Edit NFS export "+row.export.Path
 	}
+	account, many := m.exportAccount(s)
 	f := newForm(title,
 		textField("path", "Folder", s.Path, "Absolute path of the folder to share, e.g. /srv/media."),
 		textField("clients", "Clients", strings.Join(s.Clients, " "),
 			"Who may mount it, separated by spaces: an IP (192.168.1.20), a network (192.168.1.0/24), "+
 				"a hostname, an @netgroup, or * for everyone."),
+		choiceField("who", "Who uses this", whoChoices, whoIndex(many),
+			"Specific users: each client user keeps its own user ID, so IDs must match across machines. "+
+				"Many devices: every client acts as one shared account, which owns all files."),
+		textField("account", "Shared account", account,
+			"Linux account every client acts as (all_squash to its user ID). Created at Apply if it does not exist. "+
+				"Use the same account for a Samba share of this folder.").showIf(isMany),
 		choiceField("access", "Access", []string{"read-write", "read-only"}, b2i(s.ReadOnly), ""),
 		choiceField("sync", "Writes", []string{"sync (safe)", "async (faster, can lose data on a crash)"}, b2i(s.Async),
 			"sync confirms a write only once it is on disk. async is faster but a server crash or power cut can lose or corrupt data.").adv(),
 		choiceField("squash", "User mapping", []string{"root_squash", "no_root_squash", "all_squash"}, int(s.Squash),
 			"root_squash: client root acts as nobody (safe). no_root_squash: client root is root here. "+
-				"all_squash: every client user acts as nobody, or the anonymous UID/GID below.").adv(),
-		textField("anonuid", "Anonymous UID", s.AnonUID, "User ID that squashed users act as. Empty means nobody (65534).").adv(),
-		textField("anongid", "Anonymous GID", s.AnonGID, "Group ID that squashed users act as. Empty means nogroup (65534).").adv(),
+				"all_squash: every client user acts as nobody, or the anonymous UID/GID below.").adv().showIf(notMany),
+		textField("anonuid", "Anonymous UID", s.AnonUID, "User ID that squashed users act as. Empty means nobody (65534).").adv().showIf(notMany),
+		textField("anongid", "Anonymous GID", s.AnonGID, "Group ID that squashed users act as. Empty means nogroup (65534).").adv().showIf(notMany),
 		textField("other", "Other options", strings.Join(s.Other, ","), "Comma-separated exports(5) options, e.g. no_subtree_check,secure").adv(),
 	).button("Save", "save").button("Cancel", "cancel")
 	for _, p := range defaults.Presets {
@@ -200,6 +210,30 @@ func (m *Model) openExportForm(row *nfsRow) {
 	}
 	f.button("Show advanced", "advanced")
 	m.openForm(f, formCtx{kind: formExport, oldKey: old})
+}
+
+// exportAccount returns the shared account an export maps every client to,
+// and whether it is in "many devices" form: all_squash to a regular account
+// that exists or is pending. Otherwise it returns the default name.
+func (m *Model) exportAccount(s exports.Simple) (string, bool) {
+	if s.Squash != exports.SquashAll || s.AnonUID == "" {
+		return defaultSharedAccount, false
+	}
+	uid, err := strconv.Atoi(s.AnonUID)
+	if err != nil || uid < accounts.MinID || uid > accounts.MaxID {
+		return defaultSharedAccount, false
+	}
+	if u, ok := m.data.accts.UserByID(uid); ok {
+		return u.Name, true
+	}
+	for _, c := range m.q.Items() {
+		for _, a := range c.Actions {
+			if cu, ok := a.(sysops.CreateUser); ok && cu.UID == uid {
+				return cu.Name, true
+			}
+		}
+	}
+	return defaultSharedAccount, false
 }
 
 func exportFromForm(f *form) exports.Simple {
@@ -230,6 +264,10 @@ func setExportForm(f *form, s exports.Simple) {
 func (m *Model) exportPreset(p defaults.Preset) {
 	cur := exportFromForm(m.form)
 	next := defaults.NFS(p, cur)
+	if isMany(m.form) {
+		// User mapping is set by the shared account, not the preset.
+		next.Squash, next.AnonUID, next.AnonGID = cur.Squash, cur.AnonUID, cur.AnonGID
+	}
 	m.offerPreset(p, describeChanges(exportFieldDiff(cur, next)), func() { setExportForm(m.form, next) })
 }
 
@@ -268,9 +306,19 @@ func (m *Model) saveExport() tea.Cmd {
 	f := m.form
 	old := m.formCtx.oldKey
 	s := exportFromForm(f)
+	var errs []string
+	var acct *sharedAccount
+	if isMany(f) {
+		var err error
+		if acct, err = m.resolveAccount(f.text("account"), true); err != nil {
+			errs = append(errs, err.Error())
+		} else {
+			s.Squash = exports.SquashAll
+			s.AnonUID, s.AnonGID = strconv.Itoa(acct.uid), strconv.Itoa(acct.gid)
+		}
+	}
 	e := s.Export()
 
-	var errs []string
 	for _, err := range exports.Check(e) {
 		errs = append(errs, err.Error())
 	}
@@ -309,6 +357,7 @@ func (m *Model) saveExport() tea.Cmd {
 		edit:    func(c *changes.Configs) error { return c.Exports.Put(old, e) },
 		folderHint: "NFS clients write as their own user ID (client root acts as nobody). " +
 			"Set Owner or Group so those users can write here.",
+		account: acct,
 	}
 	if slices.Contains(s.Clients, "*") {
 		m.modal = newConfirm("Share with everyone?",

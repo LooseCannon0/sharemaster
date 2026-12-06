@@ -12,6 +12,7 @@ import (
 
 	"github.com/LooseCannon0/sharemaster/internal/changes"
 	"github.com/LooseCannon0/sharemaster/internal/devdata"
+	"github.com/LooseCannon0/sharemaster/internal/exports"
 	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
 
@@ -96,8 +97,9 @@ func run(t *testing.T, m Model, cmd tea.Cmd) Model {
 }
 
 type harness struct {
-	rec   *sysops.Recorder
-	paths changes.Paths
+	rec        *sysops.Recorder
+	paths      changes.Paths
+	sambaUsers []string
 }
 
 // newApp starts the app on stock Ubuntu 24.04 files in a temp folder.
@@ -114,6 +116,16 @@ func newApp(t *testing.T, w, h int) (Model, *harness) {
 		Changes: changes.Env{Paths: hs.paths, Run: hs.rec,
 			Now: func() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.Local) }},
 		PathExists: func(p string) bool { return !strings.HasPrefix(p, "/srv/new") },
+		PathOwner: func(p string) (int, int, bool) {
+			if strings.HasPrefix(p, "/srv/new") {
+				return 0, 0, false
+			}
+			if strings.HasPrefix(p, "/srv/ubuntu") {
+				return 1000, 1000, true
+			}
+			return 0, 0, true // root:root
+		},
+		SambaUsers: func() ([]string, error) { return hs.sambaUsers, nil },
 	})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return next.(Model), hs
@@ -515,6 +527,30 @@ func TestRenderFitsScreen(t *testing.T) {
 		checkFits(t, "nfs form", m.render(), w, h)
 
 		m, _ = newApp(t, w, h)
+		m = openShareForm(t, m)
+		m.form.setText("name", "family")
+		m.form.setText("path", "/srv/new/family")
+		m.form.setChoice("who", whoMany)
+		m.form.setAdvanced(true)
+		m.form.focusField("account")
+		checkFits(t, "share form many devices", m.render(), w, h)
+		m = pressButton(t, m, "save")
+		checkFits(t, "password form", m.render(), w, h)
+
+		m, _ = newApp(t, w, h)
+		m = openShareForm(t, m)
+		m.form.setText("name", "data")
+		m.form.setText("path", "/srv/data")
+		m.form.setChoice("who", whoMany)
+		m.form.setText("account", "ubuntu")
+		m.data.sambaUsers = []string{"ubuntu"}
+		m = pressButton(t, m, "save")
+		if m.modal == nil {
+			t.Fatal("expected owner dialog")
+		}
+		checkFits(t, "owner dialog", m.render(), w, h)
+
+		m, _ = newApp(t, w, h)
 		m.q.Add(changes.Change{Summary: "x", Edit: func(c *changes.Configs) error { return c.NFS.SetVersions(true, false) }})
 		m.focus = areaApply
 		m, _ = press(t, m, "enter")
@@ -540,6 +576,274 @@ func checkFits(t *testing.T, what, out string, w, h int) {
 	for i, l := range lines {
 		if lw := lipgloss.Width(l); lw > w {
 			t.Errorf("%s %dx%d: line %d is %d wide", what, w, h, i, lw)
+		}
+	}
+}
+
+// buttonIndex returns the index of the form button with action a.
+func buttonIndex(t *testing.T, f *form, a string) int {
+	t.Helper()
+	for i, x := range f.actions {
+		if x == a {
+			return i
+		}
+	}
+	t.Fatalf("no button %q", a)
+	return -1
+}
+
+// pressButton activates the form button with action a.
+func pressButton(t *testing.T, m Model, a string) Model {
+	t.Helper()
+	m.form.focus, m.form.btn = len(m.form.visible()), buttonIndex(t, m.form, a)
+	m, _ = press(t, m, "enter")
+	return m
+}
+
+func visibleKeys(f *form) string {
+	var keys []string
+	for _, fl := range f.visible() {
+		keys = append(keys, fl.key)
+	}
+	return strings.Join(keys, " ")
+}
+
+func openShareForm(t *testing.T, m Model) Model {
+	t.Helper()
+	m, _ = press(t, m, "right", "right", "enter")
+	m.smb.btn = smbBtnNew
+	m, _ = press(t, m, "enter")
+	if m.page != pageForm || m.formCtx.kind != formShare {
+		t.Fatal("share form not open")
+	}
+	return m
+}
+
+func TestManyDevicesShareEndToEnd(t *testing.T) {
+	m, hs := newApp(t, 110, 34)
+	m = openShareForm(t, m)
+	f := m.form
+	f.setText("name", "family")
+	f.setText("path", "/srv/new/family")
+	if strings.Contains(visibleKeys(f), "account") {
+		t.Fatal("shared account must be hidden in Specific users mode (the default)")
+	}
+	f.focusField("who")
+	m, _ = press(t, m, "right")
+	if got := visibleKeys(f); strings.Contains(got, "guest") || strings.Contains(got, "valid") || !strings.Contains(got, "account") {
+		t.Fatalf("many devices fields: %s", got)
+	}
+	if f.text("account") != "nas" {
+		t.Fatalf("default account = %q", f.text("account"))
+	}
+
+	// Save: nas does not exist, so the password step opens.
+	m = pressButton(t, m, "save")
+	if m.formCtx.kind != formPassword {
+		t.Fatalf("expected password step, errs = %v", m.form.errs)
+	}
+	if !strings.Contains(screen(m), "nas is a new account") {
+		t.Fatal("password note not shown")
+	}
+	m = typeText(t, m, "secret99")
+	if strings.Contains(screen(m), "secret99") {
+		t.Fatal("password shown on screen")
+	}
+	m, _ = press(t, m, "down")
+	m = typeText(t, m, "secret98")
+	m = pressButton(t, m, "save")
+	if m.formCtx.kind != formPassword || !strings.Contains(strings.Join(m.form.errs, " "), "do not match") {
+		t.Fatalf("mismatch not caught: %v", m.form.errs)
+	}
+	m = typeText(t, m, "secret99")
+	m = pressButton(t, m, "save")
+	if m.page != pageMain || m.q.Len() != 1 {
+		t.Fatalf("not queued: page %v", m.page)
+	}
+
+	c := m.q.Items()[0]
+	var acts []string
+	for _, a := range c.Actions {
+		acts = append(acts, a.Describe())
+	}
+	want := []string{
+		`Create Linux user "nas" (UID 1001, new group nas with GID 1001, no shell login, no home folder)`,
+		"Create folder /srv/new/family, owner nas:nas, mode 2775",
+		`Set Samba password for "nas"`,
+	}
+	if strings.Join(acts, "|") != strings.Join(want, "|") {
+		t.Fatalf("actions:\n%s", strings.Join(acts, "\n"))
+	}
+
+	plan, err := changes.BuildPlan(m.q, m.env.Changes)
+	if err != nil || len(plan.Problems) != 0 {
+		t.Fatalf("plan: %v %v", err, plan.Problems)
+	}
+	for _, line := range []string{"+   valid users = nas", "+   force user = nas", "+   force group = nas", "+   guest ok = no"} {
+		if !strings.Contains(plan.Files[0].Diff, line) {
+			t.Errorf("diff missing %q:\n%s", line, plan.Files[0].Diff)
+		}
+	}
+
+	// Apply and check the commands, in order.
+	m.focus = areaApply
+	m, _ = press(t, m, "enter", "enter")
+	if strings.Contains(m.modal.body, "secret99") {
+		t.Fatal("password in the confirm dialog")
+	}
+	m, cmd := press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	if m.apply.result.Failed {
+		t.Fatalf("apply failed: %+v", m.apply.result)
+	}
+	wantCmds := []string{
+		"groupadd --gid 1001 -- nas",
+		"useradd --no-create-home --shell /usr/sbin/nologin --uid 1001 --gid 1001 -- nas",
+		"mkdir -p -- /srv/new/family", "chown -- nas:nas /srv/new/family", "chmod -- 2775 /srv/new/family",
+		"systemctl try-reload-or-restart smbd.service",
+		"smbpasswd -s -a -- nas",
+	}
+	if got := hs.rec.Commands(); strings.Join(got, "|") != strings.Join(wantCmds, "|") {
+		t.Fatalf("commands:\n%s", strings.Join(got, "\n"))
+	}
+	last := hs.rec.Calls[len(hs.rec.Calls)-1]
+	if last.Stdin != "secret99\nsecret99\n" {
+		t.Fatalf("smbpasswd stdin = %q", last.Stdin)
+	}
+	if strings.Contains(screen(m), "secret99") {
+		t.Fatal("password on the result screen")
+	}
+}
+
+func TestManyDevicesExportReusesPendingAccount(t *testing.T) {
+	m, _ := newApp(t, 110, 34)
+	// A pending share creates nas.
+	m = openShareForm(t, m)
+	m.form.setText("name", "family")
+	m.form.setText("path", "/srv/new/family")
+	m.form.setChoice("who", whoMany)
+	m = pressButton(t, m, "save")
+	m.form.setText("pw", "pw123456")
+	m.form.setText("pw2", "pw123456")
+	m = pressButton(t, m, "save")
+	if m.q.Len() != 1 {
+		t.Fatal("share not queued")
+	}
+
+	// An export of the same folder for many devices: no password, no folder
+	// step, mapped to nas's planned UID/GID.
+	m, _ = press(t, m, "esc", "left", "left") // back to Overview
+	m = openNFSForm(t, m)
+	m.form.setText("path", "/srv/new/family")
+	m.form.setText("clients", "192.168.1.0/24")
+	m.form.setChoice("who", whoMany)
+	m.form.setAdvanced(true)
+	if got := visibleKeys(m.form); strings.Contains(got, "squash") || strings.Contains(got, "anonuid") || !strings.Contains(got, "sync") {
+		t.Fatalf("user mapping must be hidden in many devices mode: %s", got)
+	}
+	m = pressButton(t, m, "save")
+	if m.page != pageMain || m.q.Len() != 2 {
+		t.Fatalf("export not queued: kind %v errs %v", m.formCtx.kind, m.form)
+	}
+	e, _ := m.data.cand.Exports.Get("/srv/new/family")
+	if got := exports.Format(e); !strings.Contains(got, "all_squash") || !strings.Contains(got, "anonuid=1001") || !strings.Contains(got, "anongid=1001") {
+		t.Fatalf("export = %s", got)
+	}
+
+	// The export carries its own copy of the account and folder actions, so
+	// removing the share change does not strand it; the plan runs them once.
+	plan, _ := changes.BuildPlan(m.q, m.env.Changes)
+	if len(plan.Before) != 2 || len(plan.After) != 1 {
+		t.Fatalf("plan before=%d after=%d", len(plan.Before), len(plan.After))
+	}
+	m.q.Remove(m.q.Items()[0].ID)
+	plan, _ = changes.BuildPlan(m.q, m.env.Changes)
+	if len(plan.Before) != 2 || len(plan.After) != 0 {
+		t.Fatalf("after removing the share: before=%d after=%d", len(plan.Before), len(plan.After))
+	}
+
+	// Editing the export shows it in many devices mode with nas.
+	m.reload()
+	m.nfs.sel, m.nfs.btn = 0, nfsBtnEdit
+	for i, r := range m.nfsRows() {
+		if r.export.Path == "/srv/new/family" {
+			m.nfs.sel = i
+		}
+	}
+	m.focus = areaContent
+	m, _ = press(t, m, "enter")
+	if m.page != pageForm || !isMany(m.form) || m.form.text("account") != "nas" {
+		t.Fatalf("edit should open in many devices mode with nas")
+	}
+}
+
+func TestManyDevicesExistingAccountAndFolder(t *testing.T) {
+	m, hs := newApp(t, 110, 34)
+	hs.sambaUsers = []string{"ubuntu"}
+	m.reload()
+
+	// ubuntu exists and is a Samba user, and /srv/ubuntu is already its
+	// folder: no steps at all.
+	m = openShareForm(t, m)
+	m.form.setText("name", "u")
+	m.form.setText("path", "/srv/ubuntu")
+	m.form.setChoice("who", whoMany)
+	m.form.setText("account", "ubuntu")
+	m = pressButton(t, m, "save")
+	if m.page != pageMain || m.q.Len() != 1 || len(m.q.Items()[0].Actions) != 0 {
+		t.Fatalf("expected a plain queued change, kind %v errs %v", m.formCtx.kind, m.form)
+	}
+
+	// /srv/data belongs to root: offer to hand it over. The default keeps it.
+	m, _ = press(t, m, "up")
+	m.smb.btn = smbBtnNew
+	m, _ = press(t, m, "enter")
+	m.form.setText("name", "data")
+	m.form.setText("path", "/srv/data")
+	m.form.setChoice("who", whoMany)
+	m.form.setText("account", "ubuntu")
+	m = pressButton(t, m, "save")
+	if m.modal == nil || !strings.Contains(m.modal.body, "belongs to root:root") {
+		t.Fatalf("expected owner offer, modal %+v", m.modal)
+	}
+	m, _ = press(t, m, "esc")
+	if m.q.Len() != 1 || m.page != pageForm {
+		t.Fatal("esc must go back to the form without queuing")
+	}
+	m = pressButton(t, m, "save")
+	m, _ = press(t, m, "enter") // Leave as is
+	if m.q.Len() != 2 || len(m.q.Items()[1].Actions) != 0 {
+		t.Fatal("leave as is should queue without touching the folder")
+	}
+
+	m.q.Remove(m.q.Items()[1].ID)
+	m.reload()
+	m.focus = areaContent
+	m.smb.btn = smbBtnNew
+	m, _ = press(t, m, "enter")
+	m.form.setText("name", "data")
+	m.form.setText("path", "/srv/data")
+	m.form.setChoice("who", whoMany)
+	m.form.setText("account", "ubuntu")
+	m = pressButton(t, m, "save")
+	m, _ = press(t, m, "right", "enter") // Change owner
+	acts := m.q.Items()[len(m.q.Items())-1].Actions
+	if len(acts) != 1 || acts[0].Describe() != "Change owner of /srv/data and everything in it to ubuntu:ubuntu, folder mode 2775" {
+		t.Fatalf("actions = %v", acts)
+	}
+}
+
+func TestManyDevicesRejectsSystemAccount(t *testing.T) {
+	m, _ := newApp(t, 110, 34)
+	m = openShareForm(t, m)
+	m.form.setText("name", "x")
+	m.form.setText("path", "/srv/x")
+	m.form.setChoice("who", whoMany)
+	for _, name := range []string{"www-data", "Bad Name", "nobody"} {
+		m.form.setText("account", name)
+		m = pressButton(t, m, "save")
+		if m.q.Len() != 0 || len(m.form.errs) == 0 {
+			t.Fatalf("%q should be refused", name)
 		}
 	}
 }

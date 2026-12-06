@@ -27,6 +27,7 @@ type field struct {
 	sel      int
 	hint     string
 	advanced bool
+	when     func(f *form) bool // shown only when this returns true; nil means always
 }
 
 func newInput(value string) textinput.Model {
@@ -51,7 +52,18 @@ func choiceField(key, label string, choices []string, sel int, hint string) *fie
 	return &field{key: key, label: label, kind: fkChoice, choices: choices, sel: sel, hint: hint}
 }
 
+// secretField is a text field that shows • instead of what is typed.
+func secretField(key, label, hint string) *field {
+	fl := textField(key, label, "", hint)
+	fl.input.EchoMode = textinput.EchoPassword
+	fl.input.EchoCharacter = '•'
+	return fl
+}
+
 func (f *field) adv() *field { f.advanced = true; return f }
+
+// showIf makes the field visible only while cond holds.
+func (f *field) showIf(cond func(*form) bool) *field { f.when = cond; return f }
 
 func (f *field) value() string {
 	switch f.kind {
@@ -100,7 +112,7 @@ func (f *form) button(label, action string) *form {
 // hasAdvanced reports whether any field is advanced.
 func (f *form) hasAdvanced() bool {
 	for _, fl := range f.fields {
-		if fl.advanced {
+		if fl.advanced && (fl.when == nil || fl.when(f)) {
 			return true
 		}
 	}
@@ -110,7 +122,7 @@ func (f *form) hasAdvanced() bool {
 func (f *form) visible() []*field {
 	var out []*field
 	for _, fl := range f.fields {
-		if !fl.advanced || f.advanced {
+		if (!fl.advanced || f.advanced) && (fl.when == nil || fl.when(f)) {
 			out = append(out, fl)
 		}
 	}

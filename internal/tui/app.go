@@ -30,6 +30,12 @@ type Env struct {
 	// PathExists reports whether a share folder exists. nil means "assume
 	// it does" (no folder step).
 	PathExists func(string) bool
+	// PathOwner returns the UID and GID that own an existing folder. nil
+	// skips the folder owner check in "many devices" mode.
+	PathOwner func(string) (uid, gid int, ok bool)
+	// SambaUsers lists the users in Samba's password database. nil means
+	// there are none.
+	SambaUsers func() ([]string, error)
 }
 
 // Minimum usable terminal size.
@@ -91,10 +97,10 @@ type Model struct {
 	nfs  listState
 	smb  listState
 
-	form          *form
-	formCtx       formCtx
-	formStack     []formFrame
-	pendingFolder *pendingSave
+	form      *form
+	formCtx   formCtx
+	formStack []formFrame
+	waiting   *pendingSave // waiting for the folder or password step
 
 	apply *applyView
 }
@@ -150,8 +156,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		c := m.modal
 		m.modal = nil
-		if yes && c.action != nil {
+		switch {
+		case yes && c.action != nil:
 			return c.action(m)
+		case !yes && !c.esc && c.onNo != nil:
+			return c.onNo(m)
 		}
 		return nil
 	}

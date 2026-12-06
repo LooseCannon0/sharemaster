@@ -20,11 +20,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"time"
 
 	udiff "github.com/aymanbagabas/go-udiff"
 
+	"github.com/LooseCannon0/sharemaster/internal/accounts"
 	"github.com/LooseCannon0/sharemaster/internal/exports"
 	"github.com/LooseCannon0/sharemaster/internal/nfsconf"
 	"github.com/LooseCannon0/sharemaster/internal/sambaconf"
@@ -37,6 +39,8 @@ type Paths struct {
 	Exports    string
 	ExportsDir string // read-only: /etc/exports.d
 	NFSConf    string
+	Passwd     string // read-only: Linux users
+	Group      string // read-only: Linux groups
 }
 
 // DefaultPaths are the real system files.
@@ -46,6 +50,8 @@ func DefaultPaths() Paths {
 		Exports:    exports.DefaultPath,
 		ExportsDir: exports.DefaultDir,
 		NFSConf:    nfsconf.DefaultPath,
+		Passwd:     accounts.DefaultPasswd,
+		Group:      accounts.DefaultGroup,
 	}
 }
 
@@ -56,6 +62,8 @@ func PathsUnder(etc string) Paths {
 		Exports:    filepath.Join(etc, "exports"),
 		ExportsDir: filepath.Join(etc, "exports.d"),
 		NFSConf:    filepath.Join(etc, "nfs.conf"),
+		Passwd:     filepath.Join(etc, "passwd"),
+		Group:      filepath.Join(etc, "group"),
 	}
 }
 
@@ -190,8 +198,16 @@ func BuildPlan(q *Queue, env Env) (*Plan, error) {
 		return nil, err
 	}
 	plan := &Plan{Problems: problems}
+	// Changes that rely on the same new account or folder each carry a copy
+	// of the action that creates it, so removing one change never strands
+	// another. Identical copies run once, at the first one's position.
+	var seen []sysops.Action
 	for _, c := range q.items {
 		for _, a := range c.Actions {
+			if slices.ContainsFunc(seen, func(b sysops.Action) bool { return reflect.DeepEqual(a, b) }) {
+				continue
+			}
+			seen = append(seen, a)
 			if a.Phase() == sysops.Before {
 				plan.Before = append(plan.Before, a)
 			} else {

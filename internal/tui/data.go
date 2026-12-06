@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/LooseCannon0/sharemaster/internal/accounts"
 	"github.com/LooseCannon0/sharemaster/internal/changes"
 	"github.com/LooseCannon0/sharemaster/internal/exports"
 	"github.com/LooseCannon0/sharemaster/internal/sambaconf"
@@ -21,6 +22,9 @@ type snapshot struct {
 	extra      []exports.Sourced // /etc/exports.d, view-only
 	problems   []string          // pending changes that no longer apply
 	err        error
+
+	accts      *accounts.DB // Linux users and groups (live, not pending)
+	sambaUsers []string     // Samba password database (live)
 }
 
 func (m *Model) reload() {
@@ -28,6 +32,15 @@ func (m *Model) reload() {
 	s.live, s.cand, s.problems, s.err = changes.Replay(m.q, m.env.Changes.Paths)
 	if s.err == nil && m.env.Changes.Paths.ExportsDir != "" {
 		s.extra, _ = exports.LoadDir(m.env.Changes.Paths.ExportsDir)
+	}
+	if acc, err := accounts.Load(m.env.Changes.Paths.Passwd, m.env.Changes.Paths.Group); err == nil {
+		s.accts = acc
+	} else {
+		s.accts = &accounts.DB{}
+		s.problems = append(s.problems, "cannot read users and groups: "+err.Error())
+	}
+	if m.env.SambaUsers != nil {
+		s.sambaUsers, _ = m.env.SambaUsers() // fails when Samba is not installed: no users
 	}
 	m.data = s
 	m.nfs.clamp(len(m.nfsRows()))

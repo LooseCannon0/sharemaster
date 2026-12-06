@@ -277,3 +277,29 @@ func TestBackupsPrunedToFive(t *testing.T) {
 		t.Fatalf("%d backups kept, want %d", len(list), backup.Keep)
 	}
 }
+
+func TestSharedActionsRunOnce(t *testing.T) {
+	f := setup(t)
+	env := f.env
+	q := &Queue{}
+	nas := sysops.CreateUser{Name: "nas", UID: 1001}
+	pw := sysops.SambaPassword{Name: "nas", Password: "pw1"}
+	q.Add(Change{Summary: "a", Edit: func(*Configs) error { return nil },
+		Actions: []sysops.Action{nas, sysops.MakeDir{Path: "/srv/a"}, pw}})
+	q.Add(Change{Summary: "b", Edit: func(*Configs) error { return nil },
+		Actions: []sysops.Action{nas, sysops.MakeDir{Path: "/srv/b"}, pw,
+			sysops.SambaPassword{Name: "nas", Password: "pw2"}}})
+	plan, err := BuildPlan(q, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, a := range append(plan.Before, plan.After...) {
+		got = append(got, a.Describe())
+	}
+	want := []string{nas.Describe(), "Create folder /srv/a", "Create folder /srv/b",
+		`Set Samba password for "nas"`, `Set Samba password for "nas"`}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("got %q", got)
+	}
+}

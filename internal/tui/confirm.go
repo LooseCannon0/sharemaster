@@ -19,6 +19,8 @@ type confirm struct {
 	onYes  bool // the "yes" button is selected
 	isQuit bool
 	action func(m *Model) tea.Cmd // run when "yes" is chosen
+	onNo   func(m *Model) tea.Cmd // run when the "no" button is chosen (not on Esc)
+	esc    bool                   // closed with Esc
 }
 
 func newConfirm(title, body, yes, no string, action func(m *Model) tea.Cmd) *confirm {
@@ -54,6 +56,7 @@ func (c *confirm) handleKey(key string) (done, yes bool) {
 	case "enter", "space":
 		return true, c.onYes
 	case "esc":
+		c.esc = true
 		return true, false
 	}
 	return false, false

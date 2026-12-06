@@ -2,7 +2,10 @@ package tui
 
 import (
 	"fmt"
-	"os/user"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -19,6 +22,7 @@ const (
 	formShare
 	formVersions
 	formFolder
+	formPassword
 )
 
 // formCtx says what the open form edits.
@@ -27,12 +31,20 @@ type formCtx struct {
 	oldKey string // original path or share name; "" for new
 }
 
-// pendingSave is a validated edit waiting for the folder step.
+// pendingSave is a validated edit waiting for the follow-up steps (shared
+// account password, folder) before it is queued.
 type pendingSave struct {
 	summary    string
 	path       string
 	edit       func(*changes.Configs) error
 	folderHint string
+
+	account  *sharedAccount  // "many devices" mode
+	samba    bool            // the account signs in to Samba, so it needs a Samba password
+	password string          // from the password step
+	reuse    []sysops.Action // pending actions this change relies on, copied in
+	folder   sysops.Action   // MakeDir or SetOwner from the folder step
+	folderOK bool            // folder step done (or skipped)
 }
 
 // formStack lets the folder step sit on top of the share form, so "Back"
@@ -95,13 +107,15 @@ func (m *Model) formKey(msg tea.KeyPressMsg) tea.Cmd {
 			return m.saveVersions()
 		case formFolder:
 			return m.saveFolder()
+		case formPassword:
+			return m.savePassword()
 		}
 	}
 	return cmd
 }
 
 func (m *Model) cancelForm() {
-	if m.formCtx.kind != formFolder && m.form.dirty() {
+	if m.formCtx.kind != formFolder && m.formCtx.kind != formPassword && m.form.dirty() {
 		m.modal = newConfirm("Discard changes?", "The changes in this form have not been saved.",
 			"Discard", "Keep editing",
 			func(m *Model) tea.Cmd { m.closeAllForms(); return nil })
@@ -117,23 +131,159 @@ func (m *Model) queue(c changes.Change) {
 	m.flash = "Queued: " + c.Summary + ". Use Apply to make it live."
 }
 
-// continueSave runs after validation (and any extra confirmation): it asks
-// about creating the folder if it does not exist, then queues the change.
+// continueSave runs after validation (and any extra confirmation). It walks
+// through the follow-up steps that still apply, then queues the change:
+//
+//   - many devices + Samba: ask for the shared account's Samba password if it
+//     has none yet
+//   - missing folder: many devices creates it owned by the shared account;
+//     specific users asks for owner, group and mode
+//   - many devices + existing folder owned by someone else: offer to hand it
+//     to the shared account
 func (m *Model) continueSave(ps *pendingSave) {
-	if m.env.PathExists != nil && !m.env.PathExists(ps.path) && !m.folderQueued(ps.path) {
-		m.openFolderForm(ps)
-		return
+	if a := ps.account; a != nil && ps.samba && ps.password == "" {
+		if pw, ok := m.queuedPassword(a.name); ok {
+			ps.reuse = appendNew(ps.reuse, pw)
+		} else if !slices.Contains(m.data.sambaUsers, a.name) {
+			m.openPasswordForm(ps)
+			return
+		}
 	}
-	m.commitSave(ps, nil)
+	if !ps.folderOK {
+		if act, ok := m.queuedFolder(ps.path); ok {
+			ps.reuse = appendNew(ps.reuse, act)
+			ps.folderOK = true
+		}
+	}
+	if !ps.folderOK {
+		exists := m.env.PathExists == nil || m.env.PathExists(ps.path)
+		a := ps.account
+		switch {
+		case !exists && a != nil:
+			ps.folder = sysops.MakeDir{Path: ps.path, Owner: a.name, Group: a.group, Mode: defaults.FolderMode}
+		case !exists:
+			m.openFolderForm(ps)
+			return
+		case a != nil && m.env.PathOwner != nil:
+			if uid, gid, ok := m.env.PathOwner(ps.path); ok && (uid != a.uid || gid != a.gid) {
+				m.offerOwner(ps, uid, gid)
+				return
+			}
+		}
+		ps.folderOK = true
+	}
+	m.commitSave(ps)
 }
 
-func (m *Model) commitSave(ps *pendingSave, mk *sysops.MakeDir) {
+func (m *Model) commitSave(ps *pendingSave) {
 	c := changes.Change{Summary: ps.summary, Edit: ps.edit}
-	if mk != nil {
-		c.Actions = append(c.Actions, *mk)
+	if a := ps.account; a != nil && a.create != nil {
+		c.Actions = append(c.Actions, *a.create)
+	}
+	c.Actions = append(c.Actions, ps.reuse...)
+	if ps.folder != nil {
+		c.Actions = append(c.Actions, ps.folder)
+	}
+	if ps.password != "" {
+		c.Actions = append(c.Actions, sysops.SambaPassword{Name: ps.account.name, Password: ps.password})
 	}
 	m.closeAllForms()
+	m.waiting = nil
 	m.queue(c)
+}
+
+// appendNew appends a unless an equal action is already in list.
+func appendNew(list []sysops.Action, a sysops.Action) []sysops.Action {
+	for _, b := range list {
+		if reflect.DeepEqual(a, b) {
+			return list
+		}
+	}
+	return append(list, a)
+}
+
+// offerOwner asks whether to hand an existing folder to the shared account.
+func (m *Model) offerOwner(ps *pendingSave, uid, gid int) {
+	a := ps.account
+	owner := m.userName(uid) + ":" + m.groupName(gid)
+	set := sysops.SetOwner{Path: ps.path, Owner: a.name, Group: a.group, Mode: defaults.FolderMode}
+	c := newConfirm("Give the folder to "+a.name+"?",
+		fmt.Sprintf("%s belongs to %s. Devices act as %s, so they may only be able to read it.\n\n"+
+			"Change owner: at Apply, %s and everything in it get owner %s:%s, and the folder gets mode %s.\n\n"+
+			"Leave as is: the share is added without touching the folder.",
+			ps.path, owner, a.name, ps.path, a.name, a.group, defaults.FolderMode),
+		"Change owner", "Leave as is",
+		func(m *Model) tea.Cmd {
+			ps.folder, ps.folderOK = set, true
+			m.continueSave(ps)
+			return nil
+		})
+	c.onNo = func(m *Model) tea.Cmd {
+		ps.folderOK = true
+		m.continueSave(ps)
+		return nil
+	}
+	m.modal = c
+}
+
+func (m *Model) userName(uid int) string {
+	if u, ok := m.data.accts.UserByID(uid); ok {
+		return u.Name
+	}
+	return strconv.Itoa(uid)
+}
+
+func (m *Model) groupName(gid int) string {
+	if g, ok := m.data.accts.GroupByID(gid); ok {
+		return g.Name
+	}
+	return strconv.Itoa(gid)
+}
+
+// queuedFolder returns a pending action that creates path or changes its
+// owner.
+func (m *Model) queuedFolder(path string) (sysops.Action, bool) {
+	path = filepath.Clean(path)
+	for _, c := range m.q.Items() {
+		for _, a := range c.Actions {
+			switch x := a.(type) {
+			case sysops.MakeDir:
+				if filepath.Clean(x.Path) == path {
+					return a, true
+				}
+			case sysops.SetOwner:
+				if filepath.Clean(x.Path) == path {
+					return a, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// queuedPassword returns the last pending Samba password change for name.
+func (m *Model) queuedPassword(name string) (sysops.Action, bool) {
+	var found sysops.Action
+	for _, c := range m.q.Items() {
+		for _, a := range c.Actions {
+			if pw, ok := a.(sysops.SambaPassword); ok && pw.Name == name {
+				found = a
+			}
+		}
+	}
+	return found, found != nil
+}
+
+// queuedUser returns a pending action that creates the Linux user name.
+func (m *Model) queuedUser(name string) (sysops.CreateUser, bool) {
+	for _, c := range m.q.Items() {
+		for _, a := range c.Actions {
+			if cu, ok := a.(sysops.CreateUser); ok && cu.Name == name {
+				return cu, true
+			}
+		}
+	}
+	return sysops.CreateUser{}, false
 }
 
 func (m *Model) openFolderForm(ps *pendingSave) {
@@ -144,13 +294,14 @@ func (m *Model) openFolderForm(ps *pendingSave) {
 		textField("mode", "Mode", defaults.FolderMode, "Octal permissions, e.g. 2775: owner and group can write, others can read; new files keep the folder's group."),
 	).button("Create at Apply", "save").button("Back", "cancel")
 	f.note = ps.path + " does not exist. sharemaster can create it when you apply. " + ps.folderHint
-	m.pendingFolder = ps
+	m.waiting = ps
 	m.openForm(f, formCtx{kind: formFolder})
 }
 
 func (m *Model) saveFolder() tea.Cmd {
 	f := m.form
-	mk := sysops.MakeDir{Path: m.pendingFolder.path, Owner: f.text("owner"), Group: f.text("group"), Mode: f.text("mode")}
+	ps := m.waiting
+	mk := sysops.MakeDir{Path: ps.path, Owner: f.text("owner"), Group: f.text("group"), Mode: f.text("mode")}
 	var errs []string
 	if err := mk.Check(); err != nil {
 		errs = append(errs, err.Error())
@@ -158,34 +309,44 @@ func (m *Model) saveFolder() tea.Cmd {
 	if mk.Owner != "" && !m.userKnown(mk.Owner) {
 		errs = append(errs, fmt.Sprintf("no Linux user named %q", mk.Owner))
 	}
-	if mk.Group != "" {
-		if _, err := user.LookupGroup(mk.Group); err != nil {
-			errs = append(errs, fmt.Sprintf("no Linux group named %q", mk.Group))
-		}
+	if mk.Group != "" && !m.groupKnown(mk.Group) {
+		errs = append(errs, fmt.Sprintf("no Linux group named %q", mk.Group))
 	}
 	if len(errs) > 0 {
 		f.errs = errs
 		return nil
 	}
-	m.commitSave(m.pendingFolder, &mk)
-	m.pendingFolder = nil
+	// Creating the folder may rely on a pending new user or group.
+	for _, name := range []string{mk.Owner, mk.Group} {
+		if _, ok := m.data.accts.User(name); name != "" && !ok {
+			if cu, ok := m.queuedUser(name); ok {
+				ps.reuse = appendNew(ps.reuse, cu)
+			}
+		}
+	}
+	ps.folder, ps.folderOK = mk, true
+	m.continueSave(ps)
 	return nil
 }
 
 // userKnown reports whether a Linux user exists or is about to be created by
 // a pending change.
 func (m *Model) userKnown(name string) bool {
-	if _, err := user.Lookup(name); err == nil {
+	if _, ok := m.data.accts.User(name); ok {
 		return true
 	}
-	for _, c := range m.q.Items() {
-		for _, a := range c.Actions {
-			if cu, ok := a.(sysops.CreateUser); ok && cu.Name == name {
-				return true
-			}
-		}
+	_, ok := m.queuedUser(name)
+	return ok
+}
+
+// groupKnown reports whether a Linux group exists or is about to be created
+// along with a pending new user of the same name.
+func (m *Model) groupKnown(name string) bool {
+	if _, ok := m.data.accts.Group(name); ok {
+		return true
 	}
-	return false
+	cu, ok := m.queuedUser(name)
+	return ok && cu.Group == ""
 }
 
 // offerPreset asks before overwriting form fields with a preset.

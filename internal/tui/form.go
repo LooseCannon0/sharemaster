@@ -14,6 +14,7 @@ const (
 	fkText fieldKind = iota
 	fkToggle
 	fkChoice
+	fkChecks // several choices can be ticked
 )
 
 // field is one row of a form.
@@ -25,6 +26,7 @@ type field struct {
 	on       bool
 	choices  []string
 	sel      int
+	checked  []bool // fkChecks
 	hint     string
 	advanced bool
 	when     func(f *form) bool // shown only when this returns true; nil means always
@@ -60,6 +62,22 @@ func secretField(key, label, hint string) *field {
 	return fl
 }
 
+// checksField lets the user tick any of choices (←→ move, Space ticks).
+func checksField(key, label string, choices []string, hint string) *field {
+	return &field{key: key, label: label, kind: fkChecks, choices: choices, checked: make([]bool, len(choices)), hint: hint}
+}
+
+// ticked returns the ticked choices of a checks field.
+func (f *field) ticked() []string {
+	var out []string
+	for i, c := range f.choices {
+		if f.checked[i] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func (f *field) adv() *field { f.advanced = true; return f }
 
 // showIf makes the field visible only while cond holds.
@@ -74,6 +92,8 @@ func (f *field) value() string {
 		return "no"
 	case fkChoice:
 		return f.choices[f.sel]
+	case fkChecks:
+		return strings.Join(f.ticked(), ",")
 	}
 	return f.input.Value()
 }
@@ -107,16 +127,6 @@ func (f *form) button(label, action string) *form {
 	f.buttons = append(f.buttons, label)
 	f.actions = append(f.actions, action)
 	return f
-}
-
-// hasAdvanced reports whether any field is advanced.
-func (f *form) hasAdvanced() bool {
-	for _, fl := range f.fields {
-		if fl.advanced && (fl.when == nil || fl.when(f)) {
-			return true
-		}
-	}
-	return false
 }
 
 func (f *form) visible() []*field {
@@ -261,6 +271,17 @@ func (f *form) update(msg tea.KeyPressMsg) (action string, cmd tea.Cmd) {
 		case "right", "space":
 			c.sel = (c.sel + 1) % len(c.choices)
 		}
+	case fkChecks:
+		switch key {
+		case "left":
+			c.sel = max(0, c.sel-1)
+		case "right":
+			c.sel = min(len(c.choices)-1, c.sel+1)
+		case "space":
+			if len(c.choices) > 0 {
+				c.checked[c.sel] = !c.checked[c.sel]
+			}
+		}
 	case fkText:
 		c.input, cmd = c.input.Update(msg)
 	}
@@ -312,6 +333,45 @@ func (f *form) render(w, h int) string {
 			}
 		case fkChoice:
 			val = "‹ " + fl.choices[fl.sel] + " ›"
+		case fkChecks:
+			var items []string
+			for j, c := range fl.choices {
+				box := "[ ] "
+				if fl.checked[j] {
+					box = "[x] "
+				}
+				item := box + c
+				if focused && j == fl.sel {
+					item = styleFocused.Render(item)
+				}
+				items = append(items, item)
+			}
+			if len(items) == 0 {
+				items = []string{styleFaint.Render("(none)")}
+			}
+			// Pack whole items into rows under the value column.
+			rows := []string{""}
+			for _, it := range items {
+				last := &rows[len(rows)-1]
+				switch {
+				case *last == "":
+					*last = it
+				case lipgloss.Width(*last)+2+lipgloss.Width(it) <= max(10, w-labelWidth):
+					*last += "  " + it
+				default:
+					rows = append(rows, it)
+				}
+			}
+			add(label + "  " + rows[0])
+			for _, r := range rows[1:] {
+				add(spaces(labelWidth) + r)
+			}
+			if focused && fl.hint != "" {
+				for _, hl := range wrap(fl.hint, w-labelWidth) {
+					add(spaces(labelWidth) + styleFaint.Render(hl))
+				}
+			}
+			continue
 		}
 		add(label + "  " + val)
 		if focused && fl.hint != "" {

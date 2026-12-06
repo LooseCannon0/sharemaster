@@ -29,8 +29,7 @@ var errNoSamba = errors.New("Samba is not installed (/etc/samba/smb.conf not fou
 
 func (m *Model) renderSamba(w, h int, focused bool) string {
 	if !m.sambaInstalled() {
-		return styleTitle.Render("Samba shares") + "\n\n" +
-			strings.Join(wrap("Samba is not installed. Installing it from sharemaster arrives in milestone 7.", w), "\n")
+		return m.notInstalled("Samba shares", "samba", w, focused)
 	}
 	rows := m.smbRows()
 	nameW := max(8, (w-2-6-6-10-4)/3)
@@ -58,7 +57,7 @@ func (m *Model) renderSamba(w, h int, focused bool) string {
 
 func (m *Model) smbKey(key string) tea.Cmd {
 	if !m.sambaInstalled() {
-		return nil
+		return m.notInstalledKey(key, "samba")
 	}
 	rows := m.smbRows()
 	switch key {
@@ -326,7 +325,7 @@ func (m *Model) saveShare() tea.Cmd {
 	var acct *sharedAccount
 	if isMany(f) {
 		var err error
-		if acct, err = m.resolveAccount(f.text("account"), false); err != nil {
+		if acct, err = m.resolveAccount(f.text("account")); err != nil {
 			errs = append(errs, err.Error())
 		} else {
 			manyDevicesShare(&s, acct)

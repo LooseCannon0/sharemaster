@@ -1,0 +1,52 @@
+.TH SHAREMASTER 8 "December 2026" "sharemaster" "System Administration"
+.SH NAME
+sharemaster \- terminal UI for NFS exports, Samba shares and Samba users
+.SH SYNOPSIS
+.B sudo sharemaster
+.RB [ \-\-version ]
+.SH DESCRIPTION
+.B sharemaster
+manages NFS exports, Samba shares and Samba users on an Ubuntu 24.04 or
+26.04 server (or a distribution based on one of them). It edits the normal
+configuration files of the
+.B nfs-kernel-server
+and
+.B samba
+packages and leaves comments and hand-written lines alone.
+.PP
+Edits are queued as pending changes. The Apply screen shows a diff of every
+file and the commands that will run. Applying backs up each changed file next
+to the original (the last five are kept), checks
+.I smb.conf
+with
+.BR testparm (1),
+writes the files and reloads the services. If a reload fails, the old files
+are put back.
+.PP
+Service start, stop and restart, and installing the NFS or Samba server
+package, run straight away after a confirmation.
+.SH KEYS
+Arrow keys move, Tab and Shift+Tab switch between the tab bar, the main panel
+and the Apply button, Enter or Space activates, Esc goes back and Ctrl+C
+quits (asking first when changes are pending). There are no letter shortcuts.
+.SH FILES
+.TP
+.I /etc/exports
+NFS exports. Files in
+.I /etc/exports.d
+are shown but not changed.
+.TP
+.I /etc/nfs.conf
+NFS versions and the fixed NFSv3 ports.
+.TP
+.I /etc/samba/smb.conf
+Samba shares.
+.TP
+.IB file .bak_ YYMMDD-HHMMSS
+Backups made by Apply.
+.SH SEE ALSO
+.BR exports (5),
+.BR nfs.conf (5),
+.BR smb.conf (5),
+.BR smbpasswd (8),
+.BR pdbedit (8)

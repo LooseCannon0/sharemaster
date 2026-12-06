@@ -1,0 +1,41 @@
+# Debian package for sharemaster, built by `make package` with nfpm
+# (https://nfpm.goreleaser.com). VERSION and MAINTAINER come from the Makefile.
+name: sharemaster
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: none
+section: admin
+priority: optional
+maintainer: ${MAINTAINER}
+description: |
+  Terminal UI for NFS exports, Samba shares and Samba users.
+  Manages the standard Ubuntu nfs-kernel-server and samba packages over SSH
+  on a headless server. Edits are queued, shown as a diff and applied together,
+  with backups of every config file it changes.
+homepage: https://github.com/LooseCannon0/sharemaster
+# The NFS and Samba servers are installed from inside the app when first needed.
+suggests:
+  - nfs-kernel-server
+  - samba
+contents:
+  - src: dist/sharemaster
+    dst: /usr/sbin/sharemaster
+    file_info:
+      mode: 0755
+  - src: README.md
+    dst: /usr/share/doc/sharemaster/README.md
+    file_info:
+      mode: 0644
+  - src: dist/copyright
+    dst: /usr/share/doc/sharemaster/copyright
+    file_info:
+      mode: 0644
+  - src: packaging/lintian-overrides
+    dst: /usr/share/lintian/overrides/sharemaster
+    file_info:
+      mode: 0644
+  - src: dist/sharemaster.8.gz
+    dst: /usr/share/man/man8/sharemaster.8.gz
+    file_info:
+      mode: 0644

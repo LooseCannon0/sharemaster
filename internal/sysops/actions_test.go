@@ -19,10 +19,9 @@ func TestCreateUser(t *testing.T) {
 		a    CreateUser
 		want []string
 	}{
-		{CreateUser{Name: "alice"},
-			[]string{"useradd --no-create-home --shell /usr/sbin/nologin -- alice"}},
-		{CreateUser{Name: "alice", Groups: []string{"family", "users"}},
-			[]string{"useradd --no-create-home --shell /usr/sbin/nologin --groups family,users -- alice"}},
+		{CreateUser{Name: "alice", UID: 1002, Groups: []string{"family", "users"}},
+			[]string{"groupadd --gid 1002 -- alice",
+				"useradd --no-create-home --shell /usr/sbin/nologin --uid 1002 --gid 1002 --groups family,users -- alice"}},
 		{CreateUser{Name: "nas", UID: 1001},
 			[]string{"groupadd --gid 1001 -- nas",
 				"useradd --no-create-home --shell /usr/sbin/nologin --uid 1001 --gid 1001 -- nas"}},
@@ -50,13 +49,13 @@ func TestCreateUserRemovesNewGroupOnFailure(t *testing.T) {
 }
 
 func TestCreateUserCheck(t *testing.T) {
-	for _, a := range []CreateUser{{Name: "Bad"}, {Name: "-x"}, {Name: "a", Group: "g"},
-		{Name: "a", Groups: []string{"bad group"}}} {
+	for _, a := range []CreateUser{{Name: "Bad", UID: 1001}, {Name: "-x", UID: 1001}, {Name: "a"},
+		{Name: "a", UID: 1001, Groups: []string{"bad group"}}} {
 		if a.Check() == nil {
 			t.Errorf("%+v should be invalid", a)
 		}
 	}
-	for _, a := range []CreateUser{{Name: "nas"}, {Name: "nas", UID: 1001, Group: "users"}} {
+	for _, a := range []CreateUser{{Name: "nas", UID: 1001}, {Name: "nas", UID: 1001, Group: "users"}} {
 		if err := a.Check(); err != nil {
 			t.Errorf("%+v: %v", a, err)
 		}
@@ -91,5 +90,18 @@ func TestSetOwner(t *testing.T) {
 	}
 	if (SetOwner{Path: "/srv", Owner: "nas"}).Check() == nil {
 		t.Fatal("group is required")
+	}
+}
+
+func TestSambaEnableDelete(t *testing.T) {
+	for a, want := range map[Action]string{
+		SambaEnable{Name: "bob", Enable: true}: "smbpasswd -e -- bob",
+		SambaEnable{Name: "bob"}:               "smbpasswd -d -- bob",
+		SambaDelete{Name: "bob"}:               "smbpasswd -x -- bob",
+	} {
+		got, _, err := run(t, a, nil)
+		if err != nil || len(got) != 1 || got[0] != want || a.Phase() != After {
+			t.Errorf("%s: got %q %v", a.Describe(), got, err)
+		}
 	}
 }

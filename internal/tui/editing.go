@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -22,7 +21,9 @@ const (
 	formShare
 	formVersions
 	formFolder
-	formPassword
+	formPassword    // shared account password ("many devices")
+	formUser        // add Samba user
+	formSetPassword // change a Samba user's password
 )
 
 // formCtx says what the open form edits.
@@ -109,6 +110,10 @@ func (m *Model) formKey(msg tea.KeyPressMsg) tea.Cmd {
 			return m.saveFolder()
 		case formPassword:
 			return m.savePassword()
+		case formUser:
+			return m.saveUser()
+		case formSetPassword:
+			return m.saveSetPassword()
 		}
 	}
 	return cmd
@@ -144,7 +149,7 @@ func (m *Model) continueSave(ps *pendingSave) {
 	if a := ps.account; a != nil && ps.samba && ps.password == "" {
 		if pw, ok := m.queuedPassword(a.name); ok {
 			ps.reuse = appendNew(ps.reuse, pw)
-		} else if !slices.Contains(m.data.sambaUsers, a.name) {
+		} else if _, ok := m.sambaUser(a.name); !ok {
 			m.openPasswordForm(ps)
 			return
 		}
@@ -156,7 +161,10 @@ func (m *Model) continueSave(ps *pendingSave) {
 		}
 	}
 	if !ps.folderOK {
-		exists := m.env.PathExists == nil || m.env.PathExists(ps.path)
+		exists, uid, gid := true, 0, 0
+		if m.env.Folder != nil {
+			uid, gid, exists = m.env.Folder(ps.path)
+		}
 		a := ps.account
 		switch {
 		case !exists && a != nil:
@@ -164,11 +172,9 @@ func (m *Model) continueSave(ps *pendingSave) {
 		case !exists:
 			m.openFolderForm(ps)
 			return
-		case a != nil && m.env.PathOwner != nil:
-			if uid, gid, ok := m.env.PathOwner(ps.path); ok && (uid != a.uid || gid != a.gid) {
-				m.offerOwner(ps, uid, gid)
-				return
-			}
+		case a != nil && m.env.Folder != nil && (uid != a.uid || gid != a.gid):
+			m.offerOwner(ps, uid, gid)
+			return
 		}
 		ps.folderOK = true
 	}

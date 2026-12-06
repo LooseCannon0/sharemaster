@@ -41,8 +41,7 @@ type sharedAccount struct {
 
 // resolveAccount looks up the shared account, planning to create it (with a
 // fixed UID and a same-name group) if it neither exists nor is pending.
-// needID says the caller needs its UID/GID (NFS).
-func (m *Model) resolveAccount(name string, needID bool) (*sharedAccount, error) {
+func (m *Model) resolveAccount(name string) (*sharedAccount, error) {
 	db := m.data.accts
 	if !sysops.ValidUserName(name) {
 		return nil, fmt.Errorf("shared account %q is not a valid user name: use lowercase letters, digits, _ and -, starting with a letter", name)
@@ -54,12 +53,6 @@ func (m *Model) resolveAccount(name string, needID bool) (*sharedAccount, error)
 		return &sharedAccount{name: name, uid: u.UID, gid: u.GID, group: m.groupName(u.GID)}, nil
 	}
 	if cu, ok := m.queuedUser(name); ok {
-		if cu.UID == 0 {
-			if needID {
-				return nil, fmt.Errorf("account %q is pending without a fixed user ID; apply that change first", name)
-			}
-			return &sharedAccount{name: name, group: name, create: &cu}, nil
-		}
 		a := &sharedAccount{name: name, uid: cu.UID, gid: cu.UID, group: name, create: &cu}
 		if cu.Group != "" {
 			g, _ := db.Group(cu.Group)
@@ -68,35 +61,39 @@ func (m *Model) resolveAccount(name string, needID bool) (*sharedAccount, error)
 		return a, nil
 	}
 
-	var taken []int
-	for _, c := range m.q.Items() {
-		for _, a := range c.Actions {
-			if cu, ok := a.(sysops.CreateUser); ok && cu.UID != 0 {
-				taken = append(taken, cu.UID)
-			}
-		}
-	}
-	id, err := db.FreeID(taken...)
+	cu, err := m.newUser(name, nil)
 	if err != nil {
 		return nil, err
 	}
-	cu := sysops.CreateUser{Name: name, UID: id}
-	a := &sharedAccount{name: name, uid: id, gid: id, group: name, create: &cu}
-	if g, ok := db.Group(name); ok {
-		// A group of that name exists already: use it as the primary group.
-		cu.Group = name
+	a := &sharedAccount{name: name, uid: cu.UID, gid: cu.UID, group: name, create: &cu}
+	if cu.Group != "" {
+		g, _ := db.Group(cu.Group)
 		a.gid = g.GID
 	}
 	return a, nil
 }
 
-// accountNote describes what happens to the shared account, for flash
-// messages and form notes.
-func (a *sharedAccount) note() string {
-	if a.create != nil {
-		return fmt.Sprintf("Account %s (UID %d) will be created at Apply.", a.name, a.uid)
+// newUser plans a new Linux account with the lowest free UID (also free as a
+// GID, and not planned by a pending change) and a same-name group, or the
+// existing group of that name.
+func (m *Model) newUser(name string, groups []string) (sysops.CreateUser, error) {
+	var taken []int
+	for _, c := range m.q.Items() {
+		for _, a := range c.Actions {
+			if cu, ok := a.(sysops.CreateUser); ok {
+				taken = append(taken, cu.UID)
+			}
+		}
 	}
-	return fmt.Sprintf("Using existing account %s (UID %d).", a.name, a.uid)
+	id, err := m.data.accts.FreeID(taken...)
+	if err != nil {
+		return sysops.CreateUser{}, err
+	}
+	cu := sysops.CreateUser{Name: name, UID: id, Groups: groups}
+	if _, ok := m.data.accts.Group(name); ok {
+		cu.Group = name
+	}
+	return cu, nil
 }
 
 func (m *Model) openPasswordForm(ps *pendingSave) {

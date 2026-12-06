@@ -1,0 +1,12 @@
+sharemaster
+https://github.com/LooseCannon0/sharemaster
+
+Copyright 2026 Isaac Smith. No license has been chosen yet: all rights
+reserved.
+
+The sharemaster program is a static binary that also contains the Go
+standard library and the open source modules listed below, under their own
+licenses.
+
+================================================================================
+

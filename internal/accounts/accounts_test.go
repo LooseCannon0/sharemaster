@@ -68,8 +68,12 @@ func TestSkipsCommentsAndNIS(t *testing.T) {
 }
 
 func TestParsePdbedit(t *testing.T) {
-	got := ParsePdbedit("nas:1001:\nalice:1002:Alice Smith\n\n")
-	if !slices.Equal(got, []string{"nas", "alice"}) {
-		t.Fatalf("got %v", got)
+	// Real output from Ubuntu 24.04 and 26.04 (other lines trimmed).
+	out := "---------------\nUnix username:        alice\nNT username:          \nAccount Flags:        [U          ]\n" +
+		"---------------\nUnix username:        bob\nAccount Flags:        [DU         ]\n"
+	got := ParsePdbedit(out)
+	want := []SambaUser{{Name: "alice"}, {Name: "bob", Disabled: true}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %+v", got)
 	}
 }

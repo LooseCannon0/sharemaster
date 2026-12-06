@@ -140,18 +140,10 @@ func (m *Model) confirmApply() tea.Cmd {
 	m.modal = newConfirm("Apply changes?", b.String(), "Apply", "Cancel", func(m *Model) tea.Cmd {
 		m.apply.running = true
 		plan, env := m.apply.plan, m.env.Changes
-		rec, _ := env.Run.(*sysops.Recorder)
-		before := 0
-		if rec != nil {
-			before = len(rec.Calls)
-		}
+		recorded := recordSince(env.Run)
 		return func() tea.Msg {
 			res := changes.Apply(plan, env)
-			var recorded []string
-			if rec != nil {
-				recorded = rec.Commands()[before:]
-			}
-			return applyDoneMsg{res: res, recorded: recorded}
+			return applyDoneMsg{res: res, recorded: recorded()}
 		}
 	})
 	return nil
@@ -335,4 +327,16 @@ func truncate(s string, w int) string {
 		return string(r[:w-1]) + "…"
 	}
 	return s
+}
+
+// recordSince returns a function listing the commands r records from now on.
+// Only the dev mode and test runners record; for the real system it returns
+// nothing.
+func recordSince(r sysops.Runner) func() []string {
+	rec, ok := r.(interface{ Commands() []string })
+	if !ok {
+		return func() []string { return nil }
+	}
+	n := len(rec.Commands())
+	return func() []string { return rec.Commands()[n:] }
 }

@@ -2,7 +2,6 @@ package tui
 
 import (
 	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/LooseCannon0/sharemaster/internal/changes"
 	"github.com/LooseCannon0/sharemaster/internal/exports"
 	"github.com/LooseCannon0/sharemaster/internal/sambaconf"
-	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
 
 // snapshot is the system as the screens show it: the live files with every
@@ -23,8 +21,8 @@ type snapshot struct {
 	problems   []string          // pending changes that no longer apply
 	err        error
 
-	accts      *accounts.DB // Linux users and groups (live, not pending)
-	sambaUsers []string     // Samba password database (live)
+	accts      *accounts.DB         // Linux users and groups (live, not pending)
+	sambaUsers []accounts.SambaUser // Samba password database (live)
 }
 
 func (m *Model) reload() {
@@ -39,12 +37,13 @@ func (m *Model) reload() {
 		s.accts = &accounts.DB{}
 		s.problems = append(s.problems, "cannot read users and groups: "+err.Error())
 	}
-	if m.env.SambaUsers != nil {
-		s.sambaUsers, _ = m.env.SambaUsers() // fails when Samba is not installed: no users
+	if m.env.Changes.Run != nil {
+		s.sambaUsers, _ = accounts.SambaUsers(m.env.Changes.Run) // fails when Samba is not installed: no users
 	}
 	m.data = s
 	m.nfs.clamp(len(m.nfsRows()))
 	m.smb.clamp(len(m.smbRows()))
+	m.users.clamp(len(m.userRows()))
 }
 
 func fileExists(p string) bool {
@@ -56,11 +55,11 @@ func fileExists(p string) bool {
 }
 
 func (m *Model) nfsInstalled() bool {
-	return m.data.err == nil && fileExists(m.env.Changes.Paths.Exports)
+	return m.data.err == nil && m.installed("nfs-kernel-server") && fileExists(m.env.Changes.Paths.Exports)
 }
 
 func (m *Model) sambaInstalled() bool {
-	return m.data.err == nil && m.data.live != nil && m.data.live.Samba != nil
+	return m.data.err == nil && m.installed("samba") && m.data.live != nil && m.data.live.Samba != nil
 }
 
 // Row status shown in the list's last column.
@@ -77,8 +76,6 @@ type nfsRow struct {
 	source   string // "" for /etc/exports, else the exports.d file
 	status   string
 }
-
-func (r nfsRow) editable() bool { return r.source == "" && r.simpleOK && r.status != statusDelete }
 
 func (m *Model) nfsRows() []nfsRow {
 	if m.data == nil || m.data.err != nil {
@@ -115,8 +112,6 @@ type smbRow struct {
 	status string
 }
 
-func (r smbRow) editable() bool { return !r.share.System && r.status != statusDelete }
-
 func (m *Model) smbRows() []smbRow {
 	if m.data == nil || m.data.err != nil || m.data.live == nil || m.data.live.Samba == nil || m.data.cand.Samba == nil {
 		return nil
@@ -138,18 +133,6 @@ func (m *Model) smbRows() []smbRow {
 		}
 	}
 	return rows
-}
-
-// folderQueued reports whether a pending change already creates path.
-func (m *Model) folderQueued(path string) bool {
-	for _, c := range m.q.Items() {
-		for _, a := range c.Actions {
-			if md, ok := a.(sysops.MakeDir); ok && filepath.Clean(md.Path) == filepath.Clean(path) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // listState is the cursor position on a list screen.
@@ -236,4 +219,14 @@ func listPage(title, summary string, table func(h int) []string, warnings []stri
 	lines = append(lines, "")
 	lines = append(lines, btns...)
 	return strings.Join(lines, "\n")
+}
+
+// sambaUser looks up a user in Samba's live password database.
+func (m *Model) sambaUser(name string) (accounts.SambaUser, bool) {
+	for _, u := range m.data.sambaUsers {
+		if u.Name == name {
+			return u, true
+		}
+	}
+	return accounts.SambaUser{}, false
 }

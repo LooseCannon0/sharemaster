@@ -7,12 +7,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/LooseCannon0/sharemaster/internal/accounts"
 	"github.com/LooseCannon0/sharemaster/internal/changes"
 	"github.com/LooseCannon0/sharemaster/internal/devdata"
 	"github.com/LooseCannon0/sharemaster/internal/platform"
@@ -71,9 +69,7 @@ func main() {
 // sample files in a temp folder with every command recorded instead of run.
 // It returns the dev mode folder ("" otherwise).
 func wireSystem(env *tui.Env) (devDir string, err error) {
-	env.PathExists = func(p string) bool { _, err := os.Stat(p); return err == nil }
-	env.PathOwner = pathOwner
-	env.SambaUsers = func() ([]string, error) { return accounts.SambaUsers(sysops.Exec{}) }
+	env.Folder = sysops.FolderOwner
 	env.Changes = changes.Env{
 		Paths:    changes.DefaultPaths(),
 		Run:      sysops.Exec{},
@@ -92,24 +88,13 @@ func wireSystem(env *tui.Env) (devDir string, err error) {
 		return "", err
 	}
 	env.Changes.Paths = changes.PathsUnder(etc)
-	env.Changes.Run = &sysops.Recorder{}
-	env.SambaUsers = nil // the sample system has no Samba users yet
+	sys := devdata.NewSystem(etc)
+	env.Changes.Run = sys
+	env.Folder = sys.Folder
 	if _, err := exec.LookPath(sambaconf.TestparmBin); err != nil {
 		env.Changes.Testparm = nil // no Samba on this machine: skip that check
 	}
 	return devDir, nil
-}
-
-func pathOwner(p string) (uid, gid int, ok bool) {
-	fi, err := os.Stat(p)
-	if err != nil {
-		return 0, 0, false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, 0, false
-	}
-	return int(st.Uid), int(st.Gid), true
 }
 
 // checkEnvironment refuses to start on unsupported distros or without root,

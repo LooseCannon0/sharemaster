@@ -168,23 +168,40 @@ func (d *DB) FreeID(taken ...int) (int, error) {
 	return 0, fmt.Errorf("no free user ID between %d and %d", MinID, MaxID)
 }
 
-// SambaUsers lists the users in Samba's password database (pdbedit -L).
-func SambaUsers(r sysops.Runner) ([]string, error) {
-	out, err := r.Run("", "pdbedit", "-L")
+// SambaUser is an entry in Samba's password database.
+type SambaUser struct {
+	Name     string
+	Disabled bool
+}
+
+// SambaUsers lists Samba's password database with `pdbedit -L -v`.
+func SambaUsers(r sysops.Runner) ([]SambaUser, error) {
+	out, err := r.Run("", "pdbedit", "-L", "-v")
 	if err != nil {
 		return nil, err
 	}
 	return ParsePdbedit(out), nil
 }
 
-// ParsePdbedit parses `pdbedit -L` output: one "name:uid:full name" per line.
-func ParsePdbedit(out string) []string {
-	var names []string
+// ParsePdbedit parses `pdbedit -L -v` output: blocks separated by dashes,
+// with "Unix username:" and "Account Flags:" lines. Flag D means disabled.
+func ParsePdbedit(out string) []SambaUser {
+	var users []SambaUser
 	for _, line := range strings.Split(out, "\n") {
-		name, _, ok := strings.Cut(strings.TrimSpace(line), ":")
-		if ok && name != "" {
-			names = append(names, name)
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		switch strings.TrimSpace(key) {
+		case "Unix username":
+			users = append(users, SambaUser{Name: val})
+		case "Account Flags":
+			if n := len(users); n > 0 {
+				flags := strings.Trim(val, "[]")
+				users[n-1].Disabled = strings.Contains(flags, "D")
+			}
 		}
 	}
-	return names
+	return users
 }

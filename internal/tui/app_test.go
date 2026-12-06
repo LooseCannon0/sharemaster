@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -97,9 +98,8 @@ func run(t *testing.T, m Model, cmd tea.Cmd) Model {
 }
 
 type harness struct {
-	rec        *sysops.Recorder
-	paths      changes.Paths
-	sambaUsers []string
+	rec   *devdata.System // records commands; answers pdbedit/systemctl/dpkg queries
+	paths changes.Paths
 }
 
 // newApp starts the app on stock Ubuntu 24.04 files in a temp folder.
@@ -109,23 +109,22 @@ func newApp(t *testing.T, w, h int) (Model, *harness) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hs := &harness{rec: &sysops.Recorder{}, paths: changes.PathsUnder(etc)}
+	hs := &harness{rec: devdata.NewSystem(etc), paths: changes.PathsUnder(etc)}
 	m := New(Env{
 		DistroLabel: "Ubuntu 24.04",
 		Version:     "test",
 		Changes: changes.Env{Paths: hs.paths, Run: hs.rec,
 			Now: func() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.Local) }},
-		PathExists: func(p string) bool { return !strings.HasPrefix(p, "/srv/new") },
-		PathOwner: func(p string) (int, int, bool) {
-			if strings.HasPrefix(p, "/srv/new") {
+		// /srv/new* does not exist, /srv/ubuntu* belongs to ubuntu, the rest to root.
+		Folder: func(p string) (int, int, bool) {
+			switch {
+			case strings.HasPrefix(p, "/srv/new"):
 				return 0, 0, false
-			}
-			if strings.HasPrefix(p, "/srv/ubuntu") {
+			case strings.HasPrefix(p, "/srv/ubuntu"):
 				return 1000, 1000, true
 			}
-			return 0, 0, true // root:root
+			return 0, 0, true
 		},
-		SambaUsers: func() ([]string, error) { return hs.sambaUsers, nil },
 	})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return next.(Model), hs
@@ -543,12 +542,28 @@ func TestRenderFitsScreen(t *testing.T) {
 		m.form.setText("path", "/srv/data")
 		m.form.setChoice("who", whoMany)
 		m.form.setText("account", "ubuntu")
-		m.data.sambaUsers = []string{"ubuntu"}
 		m = pressButton(t, m, "save")
 		if m.modal == nil {
 			t.Fatal("expected owner dialog")
 		}
 		checkFits(t, "owner dialog", m.render(), w, h)
+
+		m, hs := newApp(t, w, h)
+		os.WriteFile(hs.paths.Group, append(mustRead(t, hs.paths.Group),
+			"family:x:1500:\nmedia:x:1501:\nbackup-admins:x:1502:\nphotos:x:1503:\n"...), 0o644)
+		m.reload()
+		m = openTab(t, m, tabSambaUsers)
+		m.users.btn = userBtnAdd
+		m, _ = press(t, m, "enter")
+		m = typeText(t, m, "alice")
+		m, _ = press(t, m, "down")
+		checkFits(t, "user form", m.render(), w, h)
+
+		m, _ = newApp(t, w, h)
+		m = openTab(t, m, tabServices)
+		m.svcList.btn = 1
+		m, _ = press(t, m, "enter")
+		checkFits(t, "service confirm", m.render(), w, h)
 
 		m, _ = newApp(t, w, h)
 		m.q.Add(changes.Change{Summary: "x", Edit: func(c *changes.Configs) error { return c.NFS.SetVersions(true, false) }})
@@ -778,9 +793,7 @@ func TestManyDevicesExportReusesPendingAccount(t *testing.T) {
 }
 
 func TestManyDevicesExistingAccountAndFolder(t *testing.T) {
-	m, hs := newApp(t, 110, 34)
-	hs.sambaUsers = []string{"ubuntu"}
-	m.reload()
+	m, _ := newApp(t, 110, 34) // ubuntu is a Samba user already
 
 	// ubuntu exists and is a Samba user, and /srv/ubuntu is already its
 	// folder: no steps at all.
@@ -846,4 +859,223 @@ func TestManyDevicesRejectsSystemAccount(t *testing.T) {
 			t.Fatalf("%q should be refused", name)
 		}
 	}
+}
+
+// openTab focuses the content of tab t.
+func openTab(t *testing.T, m Model, tab tabID) Model {
+	t.Helper()
+	m.tab, m.focus, m.page = tab, areaContent, pageMain
+	return m
+}
+
+func TestSambaUsersAddNewAccountWithGroups(t *testing.T) {
+	m, hs := newApp(t, 110, 34)
+	// A shared group a new account can join.
+	if err := os.WriteFile(hs.paths.Group, append(mustRead(t, hs.paths.Group), "family:x:1500:\n"...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.reload()
+	m = openTab(t, m, tabSambaUsers)
+	if s := screen(m); !strings.Contains(s, "ubuntu") || !strings.Contains(s, "UID 1000") {
+		t.Fatalf("existing Samba user not listed:\n%s", s)
+	}
+	m.users.btn = userBtnAdd
+	m, _ = press(t, m, "enter")
+	if m.formCtx.kind != formUser || strings.Contains(visibleKeys(m.form), "groups") {
+		t.Fatal("groups must stay hidden until a new name is typed")
+	}
+	m = typeText(t, m, "alice")
+	if !strings.Contains(visibleKeys(m.form), "groups") {
+		t.Fatal("groups should show for a new account")
+	}
+	g := m.form.get("groups")
+	if strings.Join(g.choices, ",") != "family,users" {
+		t.Fatalf("group choices = %v (user private groups must be left out)", g.choices)
+	}
+	m, _ = press(t, m, "down", "space") // tick family
+	m, _ = press(t, m, "down")
+	m = typeText(t, m, "pw-alice1")
+	m, _ = press(t, m, "down")
+	m = typeText(t, m, "pw-alice1")
+	m = pressButton(t, m, "save")
+	if m.page != pageMain || m.q.Len() != 1 {
+		t.Fatalf("not queued: %v", m.form)
+	}
+	if s := screen(m); !strings.Contains(s, "alice") || !strings.Contains(s, "new, UID 1001") {
+		t.Fatalf("pending user not shown:\n%s", s)
+	}
+
+	// Apply: account first, then the config (unchanged), then smbpasswd.
+	m.focus = areaApply
+	m, _ = press(t, m, "enter", "enter")
+	m, cmd := press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	if m.apply.result.Failed {
+		t.Fatalf("apply failed: %+v", m.apply.result)
+	}
+	want := []string{"groupadd --gid 1001 -- alice",
+		"useradd --no-create-home --shell /usr/sbin/nologin --uid 1001 --gid 1001 --groups family -- alice",
+		"smbpasswd -s -a -- alice"}
+	if got := hs.rec.Commands(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("commands:\n%s", strings.Join(got, "\n"))
+	}
+	// The fake system now has alice in passwd and in Samba.
+	m, _ = press(t, m, "enter")
+	if !strings.Contains(screen(openTab(t, m, tabSambaUsers)), "UID 1001") {
+		t.Fatal("alice should be a live user after Apply")
+	}
+}
+
+func TestSambaUsersValidation(t *testing.T) {
+	m, _ := newApp(t, 110, 34)
+	m = openTab(t, m, tabSambaUsers)
+	m.users.btn = userBtnAdd
+	m, _ = press(t, m, "enter")
+	for name, want := range map[string]string{
+		"ubuntu":   "already a Samba user",
+		"www-data": "system account",
+		"Bad":      "lowercase",
+	} {
+		m.form.setText("name", name)
+		m.form.setText("pw", "x")
+		m.form.setText("pw2", "x")
+		m = pressButton(t, m, "save")
+		if m.q.Len() != 0 || !strings.Contains(strings.Join(m.form.errs, " "), want) {
+			t.Errorf("%s: errs %v", name, m.form.errs)
+		}
+	}
+	m.form.setText("name", "ubuntu2")
+	m.form.setText("pw", "a")
+	m.form.setText("pw2", "b")
+	m = pressButton(t, m, "save")
+	if !strings.Contains(strings.Join(m.form.errs, " "), "do not match") {
+		t.Fatalf("errs %v", m.form.errs)
+	}
+}
+
+func TestSambaUsersPasswordToggleDelete(t *testing.T) {
+	m, hs := newApp(t, 110, 34)
+	m = openTab(t, m, tabSambaUsers)
+
+	m.users.btn = userBtnPassword
+	m, _ = press(t, m, "enter")
+	m.form.setText("pw", "newpass1")
+	m.form.setText("pw2", "newpass1")
+	m = pressButton(t, m, "save")
+	if m.q.Len() != 1 || !strings.Contains(screen(m), "password") {
+		t.Fatal("password change not queued")
+	}
+
+	m.users.btn = userBtnToggle
+	m, _ = press(t, m, "enter")
+	if m.modal == nil || !strings.Contains(m.modal.title, "Disable ubuntu") {
+		t.Fatalf("modal %+v", m.modal)
+	}
+	m, _ = press(t, m, "right", "enter")
+	if !strings.Contains(screen(m), "disabled") {
+		t.Fatal("pending disable not shown")
+	}
+
+	m.users.btn = userBtnDelete
+	m, _ = press(t, m, "enter")
+	if !strings.Contains(m.modal.body, "Linux account ubuntu and its files are kept") {
+		t.Fatalf("delete must say the Linux account stays: %s", m.modal.body)
+	}
+	m, _ = press(t, m, "right", "enter")
+	if m.q.Len() != 3 {
+		t.Fatalf("pending = %d", m.q.Len())
+	}
+
+	m.focus = areaApply
+	m, _ = press(t, m, "enter", "enter")
+	m, cmd := press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	want := []string{"smbpasswd -s -a -- ubuntu", "smbpasswd -d -- ubuntu", "smbpasswd -x -- ubuntu"}
+	if got := hs.rec.Commands(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("commands: %v", got)
+	}
+}
+
+func TestServices(t *testing.T) {
+	m, hs := newApp(t, 110, 34)
+	m = openTab(t, m, tabServices)
+	s := screen(m)
+	for _, want := range []string{"NFS server", "rpcbind", "Samba", "running", "enabled", "● Samba"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("services screen missing %q", want)
+		}
+	}
+
+	// Stop Samba (third row): confirm, run in the background, refresh.
+	m.svcList.sel, m.svcList.btn = 2, 1
+	m, _ = press(t, m, "enter")
+	if m.modal == nil || !strings.Contains(m.modal.body, "systemctl stop smbd.service") {
+		t.Fatalf("modal %+v", m.modal)
+	}
+	m, cmd := press(t, m, "right", "enter")
+	if m.busy == "" {
+		t.Fatal("should show busy while running")
+	}
+	if _, c := press(t, m, "ctrl+c"); c != nil {
+		t.Fatal("ctrl+c must wait while a service action runs")
+	}
+	m = run(t, m, cmd)
+	if m.busy != "" || !strings.Contains(m.flash, "Samba stopped") || !strings.Contains(screen(m), "stopped") {
+		t.Fatalf("flash %q", m.flash)
+	}
+	m, _ = press(t, m, "enter")
+	if !strings.Contains(m.flash, "not running") {
+		t.Fatalf("stopping again should say so: %q", m.flash)
+	}
+
+	// rpcbind is controlled together with its socket.
+	m.svcList.sel, m.svcList.btn = 1, 2
+	m, _ = press(t, m, "enter")
+	if m.modal == nil || !strings.Contains(m.modal.body, "rpcbind.socket rpcbind.service") {
+		t.Fatalf("rpcbind restart modal: %+v", m.modal)
+	}
+	m, _ = press(t, m, "esc")
+
+	// A failure shows the error.
+	hs.rec.Fail = func(c sysops.Call) error { return errors.New("Job for nfs-server.service failed") }
+	m.svcList.sel, m.svcList.btn = 0, 2
+	m, _ = press(t, m, "enter")
+	m, cmd = press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	if m.modal == nil || !strings.Contains(m.modal.body, "nfs-server.service failed") {
+		t.Fatalf("error not shown: %+v", m.modal)
+	}
+}
+
+func TestInstallFromNotInstalledTab(t *testing.T) {
+	m, hs := newApp(t, 110, 34)
+	hs.rec.NotInstalled["samba"] = true
+	m.refreshServices()
+	m.reload()
+	m = openTab(t, m, tabSambaShares)
+	if !strings.Contains(screen(m), "Install samba") {
+		t.Fatalf("install button missing:\n%s", screen(m))
+	}
+	m, _ = press(t, m, "enter")
+	if m.modal == nil || !strings.Contains(m.modal.body, "apt-get install samba") {
+		t.Fatal("install must be confirmed")
+	}
+	m, cmd := press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	want := "apt-get update -q|env DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o DPkg::Lock::Timeout=300 samba"
+	if got := strings.Join(hs.rec.Commands(), "|"); got != want {
+		t.Fatalf("commands %s", got)
+	}
+	if !m.sambaInstalled() || !strings.Contains(screen(m), "printers") {
+		t.Fatal("shares should show after installing")
+	}
+}
+
+func mustRead(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

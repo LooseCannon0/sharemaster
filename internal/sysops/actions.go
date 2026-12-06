@@ -41,29 +41,23 @@ func ValidUserName(name string) bool {
 }
 
 // CreateUser creates a Linux account that cannot log in (for Samba users and
-// shared accounts).
-//
-// With UID set, the account gets exactly that UID. Its primary group is then
-// a new group of the same name with GID = UID (created first with groupadd),
-// unless Group names an existing group to use instead. With UID 0, useradd
-// picks the IDs and creates a same-name group (Ubuntu's USERGROUPS_ENAB).
+// shared accounts) with exactly the given UID, so NFS exports can refer to it
+// before it exists. Its primary group is a new group of the same name with
+// GID = UID (created first with groupadd), unless Group names an existing
+// group to use instead.
 type CreateUser struct {
 	Name   string
 	UID    int
-	Group  string   // existing primary group (only with UID)
+	Group  string   // existing primary group; "" creates a same-name group
 	Groups []string // supplementary groups
 }
 
 func (a CreateUser) Describe() string {
-	var parts []string
-	switch {
-	case a.UID != 0 && a.Group != "":
-		parts = append(parts, fmt.Sprintf("UID %d, group %s", a.UID, a.Group))
-	case a.UID != 0:
-		parts = append(parts, fmt.Sprintf("UID %d, new group %s with GID %d", a.UID, a.Name, a.UID))
+	group := fmt.Sprintf("new group %s with GID %d", a.Name, a.UID)
+	if a.Group != "" {
+		group = "group " + a.Group
 	}
-	parts = append(parts, "no shell login, no home folder")
-	s := fmt.Sprintf("Create Linux user %q (%s)", a.Name, strings.Join(parts, ", "))
+	s := fmt.Sprintf("Create Linux user %q (UID %d, %s, no shell login, no home folder)", a.Name, a.UID, group)
 	if len(a.Groups) > 0 {
 		s += ", member of " + strings.Join(a.Groups, ", ")
 	}
@@ -76,7 +70,7 @@ func (a CreateUser) Check() error {
 	if !ValidUserName(a.Name) {
 		return fmt.Errorf("invalid user name %q: use lowercase letters, digits, _ and -, starting with a letter", a.Name)
 	}
-	if a.UID < 0 || (a.UID == 0 && a.Group != "") {
+	if a.UID <= 0 {
 		return fmt.Errorf("invalid UID %d for %q", a.UID, a.Name)
 	}
 	for _, g := range append([]string{a.Group}, a.Groups...) {
@@ -91,26 +85,20 @@ func (a CreateUser) Run(r Runner) error {
 	if err := a.Check(); err != nil {
 		return err
 	}
-	args := []string{"--no-create-home", "--shell", "/usr/sbin/nologin"}
-	newGroup := false
-	if a.UID != 0 {
-		args = append(args, "--uid", strconv.Itoa(a.UID))
-		if a.Group != "" {
-			args = append(args, "--gid", a.Group)
-		} else {
-			if _, err := r.Run("", "groupadd", "--gid", strconv.Itoa(a.UID), "--", a.Name); err != nil {
-				return err
-			}
-			newGroup = true
-			args = append(args, "--gid", strconv.Itoa(a.UID))
+	id := strconv.Itoa(a.UID)
+	group := a.Group
+	if group == "" {
+		if _, err := r.Run("", "groupadd", "--gid", id, "--", a.Name); err != nil {
+			return err
 		}
+		group = id
 	}
+	args := []string{"--no-create-home", "--shell", "/usr/sbin/nologin", "--uid", id, "--gid", group}
 	if len(a.Groups) > 0 {
 		args = append(args, "--groups", strings.Join(a.Groups, ","))
 	}
-	args = append(args, "--", a.Name)
-	if _, err := r.Run("", "useradd", args...); err != nil {
-		if newGroup {
+	if _, err := r.Run("", "useradd", append(args, "--", a.Name)...); err != nil {
+		if a.Group == "" {
 			r.Run("", "groupdel", "--", a.Name) // best effort: do not leave the group behind
 		}
 		return err
@@ -180,6 +168,52 @@ func (a SambaPassword) Run(r Runner) error {
 		return fmt.Errorf("invalid password for %q", a.Name)
 	}
 	_, err := r.Run(a.Password+"\n"+a.Password+"\n", "smbpasswd", "-s", "-a", "--", a.Name)
+	return err
+}
+
+// SambaEnable enables or disables a Samba user (smbpasswd -e / -d). A
+// disabled user cannot connect; the password is kept.
+type SambaEnable struct {
+	Name   string
+	Enable bool
+}
+
+func (a SambaEnable) Describe() string {
+	if a.Enable {
+		return fmt.Sprintf("Enable Samba user %q", a.Name)
+	}
+	return fmt.Sprintf("Disable Samba user %q", a.Name)
+}
+func (SambaEnable) Phase() Phase { return After }
+
+func (a SambaEnable) Run(r Runner) error {
+	if !ValidUserName(a.Name) {
+		return fmt.Errorf("invalid user name %q", a.Name)
+	}
+	flag := "-d"
+	if a.Enable {
+		flag = "-e"
+	}
+	_, err := r.Run("", "smbpasswd", flag, "--", a.Name)
+	return err
+}
+
+// SambaDelete removes a user from Samba's password database (smbpasswd -x).
+// The Linux account is kept.
+type SambaDelete struct {
+	Name string
+}
+
+func (a SambaDelete) Describe() string {
+	return fmt.Sprintf("Remove Samba user %q (the Linux account is kept)", a.Name)
+}
+func (SambaDelete) Phase() Phase { return After }
+
+func (a SambaDelete) Run(r Runner) error {
+	if !ValidUserName(a.Name) {
+		return fmt.Errorf("invalid user name %q", a.Name)
+	}
+	_, err := r.Run("", "smbpasswd", "-x", "--", a.Name)
 	return err
 }
 

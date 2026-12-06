@@ -28,9 +28,7 @@ const (
 
 func (m *Model) renderNFS(w, h int, focused bool) string {
 	if !m.nfsInstalled() {
-		return styleTitle.Render("NFS exports") + "\n\n" +
-			strings.Join(wrap("The NFS server (nfs-kernel-server) is not installed. "+
-				"Installing it from sharemaster arrives in milestone 7.", w), "\n")
+		return m.notInstalled("NFS exports", "nfs-kernel-server", w, focused)
 	}
 	rows := m.nfsRows()
 	summary := ""
@@ -99,7 +97,7 @@ func rwro(readOnly bool) string {
 
 func (m *Model) nfsKey(key string) tea.Cmd {
 	if !m.nfsInstalled() {
-		return nil
+		return m.notInstalledKey(key, "nfs-kernel-server")
 	}
 	rows := m.nfsRows()
 	switch key {
@@ -310,7 +308,7 @@ func (m *Model) saveExport() tea.Cmd {
 	var acct *sharedAccount
 	if isMany(f) {
 		var err error
-		if acct, err = m.resolveAccount(f.text("account"), true); err != nil {
+		if acct, err = m.resolveAccount(f.text("account")); err != nil {
 			errs = append(errs, err.Error())
 		} else {
 			s.Squash = exports.SquashAll

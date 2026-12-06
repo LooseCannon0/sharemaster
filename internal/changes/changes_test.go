@@ -62,7 +62,7 @@ func addShare(q *Queue) {
 			return c.Samba.PutShare("", sambaconf.Share{Name: "media", Path: "/srv/media", Browseable: true, ValidUsers: "alice"})
 		},
 		Actions: []sysops.Action{
-			sysops.CreateUser{Name: "alice"},
+			sysops.CreateUser{Name: "alice", UID: 1001},
 			sysops.MakeDir{Path: "/srv/media", Owner: "alice", Group: "alice", Mode: "2775"},
 		},
 	})
@@ -137,7 +137,8 @@ func TestApplySuccess(t *testing.T) {
 		t.Fatalf("apply failed: %+v", res.Steps)
 	}
 	want := []string{
-		"useradd --no-create-home --shell /usr/sbin/nologin -- alice",
+		"groupadd --gid 1001 -- alice",
+		"useradd --no-create-home --shell /usr/sbin/nologin --uid 1001 --gid 1001 -- alice",
 		"mkdir -p -- /srv/media",
 		"chown -- alice:alice /srv/media",
 		"chmod -- 2775 /srv/media",
@@ -210,8 +211,9 @@ func TestBeforeActionFailureStopsEarly(t *testing.T) {
 	if f.read(t, f.env.Paths.SmbConf) != f.stock[f.env.Paths.SmbConf] {
 		t.Fatal("config must not be written when a user cannot be created")
 	}
-	if len(f.rec.Calls) != 1 {
-		t.Fatalf("nothing should run after the failure: %v", f.rec.Commands())
+	// groupadd, the failing useradd, then the cleanup groupdel; nothing else.
+	if got := f.rec.Commands(); len(got) != 3 || got[2] != "groupdel -- alice" {
+		t.Fatalf("nothing should run after the failure: %v", got)
 	}
 }
 

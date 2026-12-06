@@ -19,6 +19,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/LooseCannon0/sharemaster/internal/changes"
+	"github.com/LooseCannon0/sharemaster/internal/services"
 )
 
 // Env describes the environment the app runs in.
@@ -26,16 +27,10 @@ type Env struct {
 	DistroLabel string // e.g. "Ubuntu 24.04"
 	DevMode     bool   // SHAREMASTER_DEV=1: distro/root checks skipped, commands recorded
 	Version     string
-	Changes     changes.Env
-	// PathExists reports whether a share folder exists. nil means "assume
-	// it does" (no folder step).
-	PathExists func(string) bool
-	// PathOwner returns the UID and GID that own an existing folder. nil
-	// skips the folder owner check in "many devices" mode.
-	PathOwner func(string) (uid, gid int, ok bool)
-	// SambaUsers lists the users in Samba's password database. nil means
-	// there are none.
-	SambaUsers func() ([]string, error)
+	Changes     changes.Env // Changes.Run also answers the read-only queries (pdbedit, systemctl show, ...)
+	// Folder reports whether a folder exists and which UID and GID own it.
+	// nil means "assume every folder exists" (no folder steps).
+	Folder func(path string) (uid, gid int, ok bool)
 }
 
 // Minimum usable terminal size.
@@ -92,10 +87,16 @@ type Model struct {
 	modal  *confirm
 	quit   bool
 
-	q    *changes.Queue
-	data *snapshot
-	nfs  listState
-	smb  listState
+	q       *changes.Queue
+	data    *snapshot
+	nfs     listState
+	smb     listState
+	users   listState
+	svcList listState
+
+	svc    []services.Status
+	svcErr error
+	busy   string // a service action or install is running; shown in the footer
 
 	form      *form
 	formCtx   formCtx
@@ -108,6 +109,7 @@ type Model struct {
 // New creates the root model and loads the config files.
 func New(env Env) Model {
 	m := Model{env: env, q: &changes.Queue{}}
+	m.refreshServices()
 	m.reload()
 	return m
 }
@@ -127,6 +129,9 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		m.width, m.height = msg.Width, msg.Height
 	case applyDoneMsg:
 		m.applyDone(msg)
+		m.refreshServices()
+	case svcDoneMsg:
+		m.svcDone(msg)
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
@@ -137,6 +142,9 @@ func (m *Model) pending() int { return m.q.Len() }
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
+	if m.busy != "" || (m.apply != nil && m.apply.running) {
+		return nil // never quit or start something else halfway through
+	}
 	m.flash = ""
 
 	if key == "ctrl+c" {
@@ -201,6 +209,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 			return m.nfsKey(key)
 		case tabSambaShares:
 			return m.smbKey(key)
+		case tabSambaUsers:
+			return m.usersKey(key)
+		case tabServices:
+			return m.servicesKey(key)
 		}
 	case areaApply:
 		switch key {
@@ -315,16 +327,16 @@ func (m Model) contentFor(t tabID, w, h int) string {
 		return m.renderNFS(w, h, focused)
 	case tabSambaShares:
 		return m.renderSamba(w, h, focused)
+	case tabSambaUsers:
+		return m.renderUsers(w, h, focused)
+	case tabServices:
+		return m.renderServices(w, h, focused)
 	}
 	title := styleTitle.Render(tabNames[t])
 	var body string
 	switch t {
 	case tabOverview:
 		body = m.overview()
-	case tabSambaUsers:
-		body = styleFaint.Render("Samba users: add, set password, enable/disable, delete.\nComing in milestone 6.")
-	case tabServices:
-		body = styleFaint.Render("Service status and control for nfs-server, rpcbind and smbd.\nComing in milestone 7.")
 	case tabConnections:
 		body = styleFaint.Render("Connected Samba clients (read-only).\nComing in milestone 8.")
 	case tabBackups:
@@ -359,6 +371,7 @@ func (m Model) overview() string {
 			}
 		}
 		b.WriteString("Samba shares:  " + strconv.Itoa(n) + "\n")
+		b.WriteString("Samba users:   " + strconv.Itoa(len(m.userRows())) + "\n")
 	} else {
 		b.WriteString("Samba:         not installed\n")
 	}
@@ -370,13 +383,28 @@ func (m Model) overview() string {
 }
 
 func (m Model) sidePanel() string {
-	return styleTitle.Render("Status") + "\n\n" +
-		styleFaint.Render("Service, firewall and\nhardening status will\nappear here.")
+	lines := []string{styleTitle.Render("Status"), ""}
+	for _, st := range m.svc {
+		switch {
+		case !st.Installed:
+			lines = append(lines, styleFaint.Render("○ "+st.Name), styleFaint.Render("  not installed"))
+		case st.Running():
+			lines = append(lines, styleOK.Render("●")+" "+padRight(st.Name, 11)+" "+st.State())
+		default:
+			lines = append(lines, styleError.Render("●")+" "+padRight(st.Name, 11)+" "+st.State())
+		}
+	}
+	if len(m.svc) == 0 {
+		lines = append(lines, styleFaint.Render("Service state unknown"))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m Model) renderFooter() string {
 	var help string
 	switch {
+	case m.busy != "":
+		help = m.busy
 	case m.modal != nil:
 		help = "←→ choose  Enter/Space confirm  Esc cancel"
 	case m.page == pageForm:

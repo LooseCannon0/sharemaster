@@ -7,8 +7,8 @@
 //  1. "before" actions: create Linux users, create folders, set owner/mode
 //  2. back up each config file that changes
 //  3. write the new files (each via temp file + atomic rename)
-//  4. reload: smbd reload, nfs-server restart (if nfs.conf changed),
-//     exportfs -ra
+//  4. reload: Samba reload, NFS server and rpc.statd restart (if nfs.conf
+//     changed), exportfs -ra
 //  5. if a write or reload fails, restore every written file from the
 //     pre-apply content and reload again
 //  6. "after" actions: Samba password database changes
@@ -29,6 +29,7 @@ import (
 	"github.com/LooseCannon0/sharemaster/internal/accounts"
 	"github.com/LooseCannon0/sharemaster/internal/exports"
 	"github.com/LooseCannon0/sharemaster/internal/nfsconf"
+	"github.com/LooseCannon0/sharemaster/internal/platform"
 	"github.com/LooseCannon0/sharemaster/internal/sambaconf"
 	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
@@ -67,8 +68,9 @@ func PathsUnder(etc string) Paths {
 	}
 }
 
-// Configs are the parsed config files. Samba or NFS is nil when its file
-// does not exist (the package is not installed).
+// Configs are the parsed config files. Samba is nil when smb.conf does not
+// exist (Samba is not installed). A missing nfs.conf is empty: Alpine ships
+// none, and Apply creates it when needed.
 type Configs struct {
 	Samba   *sambaconf.Config
 	Exports *exports.File
@@ -92,7 +94,7 @@ func LoadConfigs(p Paths) (*Configs, error) {
 		if !os.IsNotExist(err) {
 			return nil, err
 		}
-		c.NFS = nil
+		c.NFS = nfsconf.Parse("")
 	}
 	return c, nil
 }
@@ -137,6 +139,7 @@ func (q *Queue) Clear() { q.items = nil }
 
 // Env is what Apply needs from the outside world.
 type Env struct {
+	Family   platform.Family // how services are reloaded
 	Paths    Paths
 	Run      sysops.Runner
 	Testparm func(path string) error
@@ -149,6 +152,7 @@ type FileChange struct {
 	Before string
 	After  string
 	Diff   string // unified diff, Before → After
+	New    bool   // the file does not exist yet (nfs.conf on Alpine)
 }
 
 // Plan is what Apply will do, for the preview screen.
@@ -158,16 +162,9 @@ type Plan struct {
 	After       []sysops.Action
 	Problems    []string // anything here blocks Apply
 	ReloadSamba bool
-	RestartNFS  bool // nfs.conf changed: restart nfs-server and rpc-statd
+	RestartNFS  bool // nfs.conf changed: restart the NFS server and rpc.statd
 	ReexportNFS bool
 }
-
-// Commands that make changes take effect.
-var (
-	cmdReloadSamba = []string{"systemctl", "try-reload-or-restart", "smbd.service"}
-	cmdRestartNFS  = []string{"systemctl", "try-restart", "nfs-server.service", "rpc-statd.service"}
-	cmdReexport    = []string{"exportfs", "-ra"}
-)
 
 // Replay loads the live files twice and applies every queued edit to the
 // second copy. Edits that fail are reported as problems and skipped. Screens
@@ -228,11 +225,9 @@ func BuildPlan(q *Queue, env Env) (*Plan, error) {
 		plan.ReexportNFS = true
 		plan.Problems = append(plan.Problems, validateExports(live.Exports, cand.Exports)...)
 	}
-	if live.NFS != nil && cand.NFS != nil {
-		if fc, ok := fileChange(env.Paths.NFSConf, live.NFS.String(), cand.NFS.String()); ok {
-			plan.Files = append(plan.Files, fc)
-			plan.RestartNFS = true
-		}
+	if fc, ok := fileChange(env.Paths.NFSConf, live.NFS.String(), cand.NFS.String()); ok {
+		plan.Files = append(plan.Files, fc)
+		plan.RestartNFS = true
 	}
 	return plan, nil
 }
@@ -241,11 +236,13 @@ func fileChange(path, before, after string) (FileChange, bool) {
 	if before == after {
 		return FileChange{}, false
 	}
+	_, err := os.Stat(path)
 	return FileChange{
 		Path:   path,
 		Before: before,
 		After:  after,
 		Diff:   udiff.Unified(path, path+" (new)", before, after),
+		New:    os.IsNotExist(err),
 	}, true
 }
 

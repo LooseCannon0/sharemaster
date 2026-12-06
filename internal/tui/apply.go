@@ -129,7 +129,11 @@ func (m *Model) confirmApply() tea.Cmd {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Apply %d change(s)?\n", m.q.Len())
 	for _, f := range a.plan.Files {
-		fmt.Fprintf(&b, "\n• write %s (the old file is backed up next to it)", f.Path)
+		if f.New {
+			fmt.Fprintf(&b, "\n• create %s", f.Path)
+		} else {
+			fmt.Fprintf(&b, "\n• write %s (the old file is backed up next to it)", f.Path)
+		}
 	}
 	for _, act := range append(append([]sysops.Action{}, a.plan.Before...), a.plan.After...) {
 		fmt.Fprintf(&b, "\n• %s", act.Describe())
@@ -152,10 +156,10 @@ func (m *Model) confirmApply() tea.Cmd {
 func serviceEffects(p *changes.Plan) []string {
 	var out []string
 	if p.ReloadSamba {
-		out = append(out, "reload Samba (smbd), if running; connected clients stay connected")
+		out = append(out, "reload Samba, if running; connected clients stay connected")
 	}
 	if p.RestartNFS {
-		out = append(out, "restart the NFS server (nfs-server, rpc-statd); connected clients pause briefly")
+		out = append(out, "restart the NFS server and rpc.statd, if running; connected clients pause briefly")
 	}
 	if p.ReexportNFS || p.RestartNFS {
 		out = append(out, "re-export NFS shares (exportfs -ra)")
@@ -225,7 +229,11 @@ func (m *Model) renderApply(w, h int) string {
 			}
 		}
 		for _, f := range p.Files {
-			add("", styleTitle.Render("Changes to "+f.Path))
+			title := "Changes to " + f.Path
+			if f.New {
+				title = "New file " + f.Path
+			}
+			add("", styleTitle.Render(title))
 			for _, dl := range strings.Split(strings.TrimRight(f.Diff, "\n"), "\n") {
 				add(diffLines(dl, w)...)
 			}

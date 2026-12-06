@@ -1,5 +1,5 @@
-// Package sysops runs the system commands sharemaster needs (useradd, mkdir,
-// chown, chmod, systemctl, ...). Everything goes through a Runner so that dev
+// Package sysops runs the system commands sharemaster needs (useradd or
+// adduser, mkdir, chown, chmod, smbpasswd, ...). Everything goes through a Runner so that dev
 // mode and tests can record commands instead of executing them.
 package sysops
 

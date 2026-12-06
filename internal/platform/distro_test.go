@@ -10,7 +10,7 @@ func TestParseAndSupport(t *testing.T) {
 		name      string
 		osRelease string
 		wantOK    bool
-		wantBase  string
+		wantRel   Release
 		wantLabel string
 	}{
 		{
@@ -21,7 +21,7 @@ VERSION_ID="24.04"
 ID=ubuntu
 ID_LIKE=debian
 UBUNTU_CODENAME=noble`,
-			wantOK: true, wantBase: "24.04", wantLabel: "Ubuntu 24.04",
+			wantOK: true, wantRel: Release{Ubuntu, "24.04"}, wantLabel: "Ubuntu 24.04",
 		},
 		{
 			name: "ubuntu 26.04",
@@ -30,7 +30,7 @@ VERSION_ID="26.04"
 ID=ubuntu
 ID_LIKE=debian
 UBUNTU_CODENAME=resolute`,
-			wantOK: true, wantBase: "26.04", wantLabel: "Ubuntu 26.04",
+			wantOK: true, wantRel: Release{Ubuntu, "26.04"}, wantLabel: "Ubuntu 26.04",
 		},
 		{
 			name: "linux mint on noble",
@@ -40,7 +40,7 @@ ID=linuxmint
 ID_LIKE="ubuntu debian"
 VERSION_ID="22"
 UBUNTU_CODENAME=noble`,
-			wantOK: true, wantBase: "24.04", wantLabel: "Linux Mint 22 (Ubuntu 24.04)",
+			wantOK: true, wantRel: Release{Ubuntu, "24.04"}, wantLabel: "Linux Mint 22 (Ubuntu 24.04)",
 		},
 		{
 			name: "ubuntu interim release",
@@ -66,6 +66,34 @@ PRETTY_NAME="Fedora Linux 44 (KDE Plasma Desktop Edition)"`,
 			wantOK: false, wantLabel: "Fedora Linux 44 (KDE Plasma Desktop Edition)",
 		},
 		{
+			name: "alpine 3.25",
+			osRelease: `NAME="Alpine Linux"
+ID=alpine
+VERSION_ID=3.25.0
+PRETTY_NAME="Alpine Linux v3.25"`,
+			wantOK: true, wantRel: Release{Alpine, "3.25"}, wantLabel: "Alpine 3.25",
+		},
+		{
+			name:      "alpine 3.22 point release",
+			osRelease: "ID=alpine\nVERSION_ID=3.22.4\nPRETTY_NAME=\"Alpine Linux v3.22\"",
+			wantOK:    true, wantRel: Release{Alpine, "3.22"}, wantLabel: "Alpine 3.22",
+		},
+		{
+			name:      "alpine 3.21 (end of life)",
+			osRelease: "ID=alpine\nVERSION_ID=3.21.5\nPRETTY_NAME=\"Alpine Linux v3.21\"",
+			wantOK:    false, wantLabel: "Alpine Linux v3.21",
+		},
+		{
+			name:      "alpine edge",
+			osRelease: "ID=alpine\nVERSION_ID=3.25.0_alpha20261201\nPRETTY_NAME=\"Alpine Linux edge\"",
+			wantOK:    false, wantLabel: "Alpine Linux edge",
+		},
+		{
+			name:      "postmarketOS (alpine-based, own versions)",
+			osRelease: "ID=postmarketos\nID_LIKE=alpine\nVERSION_ID=v25.12\nPRETTY_NAME=\"postmarketOS v25.12\"",
+			wantOK:    false, wantLabel: "postmarketOS v25.12",
+		},
+		{
 			name:      "non-ubuntu claiming noble codename",
 			osRelease: "ID=fedora\nUBUNTU_CODENAME=noble\nPRETTY_NAME=Weird",
 			wantOK:    false, wantLabel: "Weird",
@@ -77,9 +105,9 @@ PRETTY_NAME="Fedora Linux 44 (KDE Plasma Desktop Edition)"`,
 			if err != nil {
 				t.Fatal(err)
 			}
-			base, ok := d.Base()
-			if ok != tc.wantOK || base != tc.wantBase {
-				t.Errorf("Base() = %q, %v; want %q, %v", base, ok, tc.wantBase, tc.wantOK)
+			rel, ok := d.Release()
+			if ok != tc.wantOK || (ok && rel != tc.wantRel) {
+				t.Errorf("Release() = %v, %v; want %v, %v", rel, ok, tc.wantRel, tc.wantOK)
 			}
 			if got := d.Label(); got != tc.wantLabel {
 				t.Errorf("Label() = %q; want %q", got, tc.wantLabel)

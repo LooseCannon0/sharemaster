@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/LooseCannon0/sharemaster/internal/platform"
 )
 
 func run(t *testing.T, a Action, fail func(Call) error) ([]string, []Call, error) {
@@ -27,6 +29,14 @@ func TestCreateUser(t *testing.T) {
 				"useradd --no-create-home --shell /usr/sbin/nologin --uid 1001 --gid 1001 -- nas"}},
 		{CreateUser{Name: "nas", UID: 1001, Group: "media"},
 			[]string{"useradd --no-create-home --shell /usr/sbin/nologin --uid 1001 --gid media -- nas"}},
+		// Alpine: busybox. Commands checked on Alpine 3.22 and 3.25.
+		{CreateUser{Name: "alice", UID: 1002, Groups: []string{"family", "users"}, Family: platform.Alpine},
+			[]string{"addgroup -g 1002 -- alice",
+				"adduser -D -H -s /sbin/nologin -u 1002 -G alice -- alice",
+				"addgroup -- alice family",
+				"addgroup -- alice users"}},
+		{CreateUser{Name: "nas", UID: 1001, Group: "media", Family: platform.Alpine},
+			[]string{"adduser -D -H -s /sbin/nologin -u 1001 -G media -- nas"}},
 	}
 	for _, c := range cases {
 		got, _, err := run(t, c.a, nil)
@@ -44,6 +54,34 @@ func TestCreateUserRemovesNewGroupOnFailure(t *testing.T) {
 		return nil
 	})
 	if err == nil || got[len(got)-1] != "groupdel -- nas" {
+		t.Fatalf("got %q %v", got, err)
+	}
+}
+
+func TestCreateUserBusyboxCleanup(t *testing.T) {
+	failOn := func(name string, arg string) func(Call) error {
+		return func(c Call) error {
+			if c.Name == name && slices.Contains(c.Args, arg) {
+				return errors.New("failed")
+			}
+			return nil
+		}
+	}
+	// adduser fails: remove the new group.
+	got, _, err := run(t, CreateUser{Name: "nas", UID: 1001, Family: platform.Alpine}, failOn("adduser", "nas"))
+	if err == nil || got[len(got)-1] != "delgroup -- nas" {
+		t.Fatalf("got %q %v", got, err)
+	}
+	// A supplementary group fails: deluser removes the user and its new group.
+	got, _, err = run(t, CreateUser{Name: "nas", UID: 1001, Groups: []string{"gone"}, Family: platform.Alpine},
+		failOn("addgroup", "gone"))
+	if err == nil || got[len(got)-1] != "deluser nas" {
+		t.Fatalf("got %q %v", got, err)
+	}
+	// ... but not when the primary group existed before: deluser would delete it.
+	got, _, err = run(t, CreateUser{Name: "nas", UID: 1001, Group: "nas", Groups: []string{"gone"}, Family: platform.Alpine},
+		failOn("addgroup", "gone"))
+	if err == nil || slices.Contains(got, "deluser nas") {
 		t.Fatalf("got %q %v", got, err)
 	}
 }

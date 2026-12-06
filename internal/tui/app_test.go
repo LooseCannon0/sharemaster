@@ -105,15 +105,22 @@ type harness struct {
 // newApp starts the app on stock Ubuntu 24.04 files in a temp folder.
 func newApp(t *testing.T, w, h int) (Model, *harness) {
 	t.Helper()
-	etc, err := devdata.Install(t.TempDir())
+	return newAppOn(t, devdata.Ubuntu24, w, h)
+}
+
+// newAppOn starts the app on a release's stock files in a temp folder.
+func newAppOn(t *testing.T, release string, w, h int) (Model, *harness) {
+	t.Helper()
+	etc, err := devdata.Install(t.TempDir(), release)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hs := &harness{rec: devdata.NewSystem(etc), paths: changes.PathsUnder(etc)}
+	family := devdata.Family(release)
+	hs := &harness{rec: devdata.NewSystem(etc, family), paths: changes.PathsUnder(etc)}
 	m := New(Env{
-		DistroLabel: "Ubuntu 24.04",
+		DistroLabel: release,
 		Version:     "test",
-		Changes: changes.Env{Paths: hs.paths, Run: hs.rec,
+		Changes: changes.Env{Family: family, Paths: hs.paths, Run: hs.rec,
 			Now: func() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.Local) }},
 		// /srv/new* does not exist, /srv/ubuntu* belongs to ubuntu, the rest to root.
 		Folder: func(p string) (int, int, bool) {
@@ -1078,4 +1085,159 @@ func mustRead(t *testing.T, p string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// The Alpine tests cover what differs there: busybox accounts, OpenRC,
+// apk, and the missing nfs.conf.
+
+func TestAlpineManyDevicesShare(t *testing.T) {
+	m, hs := newAppOn(t, devdata.Alpine, 110, 34)
+	m = openShareForm(t, m)
+	m.form.setText("name", "family")
+	m.form.setText("path", "/srv/new/family")
+	m.form.setChoice("who", whoMany)
+	m = pressButton(t, m, "save")
+	if m.formCtx.kind != formPassword {
+		t.Fatalf("expected password step, errs = %v", m.form.errs)
+	}
+	m = typeText(t, m, "secret99")
+	m, _ = press(t, m, "down")
+	m = typeText(t, m, "secret99")
+	m = pressButton(t, m, "save")
+
+	m.focus = areaApply
+	m, _ = press(t, m, "enter", "enter")
+	m, cmd := press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	if m.apply.result.Failed {
+		t.Fatalf("apply failed: %+v", m.apply.result)
+	}
+	// Alpine's stock passwd has no regular user, so nas gets 1000.
+	want := []string{
+		"addgroup -g 1000 -- nas",
+		"adduser -D -H -s /sbin/nologin -u 1000 -G nas -- nas",
+		"mkdir -p -- /srv/new/family", "chown -- nas:nas /srv/new/family", "chmod -- 2775 /srv/new/family",
+		"rc-service --ifstarted samba reload",
+		"smbpasswd -s -a -- nas",
+	}
+	if got := hs.rec.Commands(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("commands:\n%s", strings.Join(got, "\n"))
+	}
+	m, _ = press(t, m, "esc")
+	m = openTab(t, m, tabSambaUsers)
+	if s := screen(m); !strings.Contains(s, "nas") || !strings.Contains(s, "UID 1000") {
+		t.Fatalf("users tab:\n%s", s)
+	}
+}
+
+func TestAlpineNFSVersionsCreatesNFSConf(t *testing.T) {
+	m, hs := newAppOn(t, devdata.Alpine, 110, 34)
+	if _, err := os.Stat(hs.paths.NFSConf); !os.IsNotExist(err) {
+		t.Fatal("Alpine ships no nfs.conf")
+	}
+	m, _ = press(t, m, "right", "enter")
+	if !strings.Contains(screen(m), "NFSv3 on · NFSv4 on") {
+		t.Fatalf("defaults:\n%s", screen(m))
+	}
+	m.nfs.btn = nfsBtnVersions
+	m, _ = press(t, m, "enter", "space") // v3 off
+	m.form.focus = len(m.form.visible())
+	m, _ = press(t, m, "enter")
+	m, _ = press(t, m, "esc")
+	m.focus = areaApply
+	m, _ = press(t, m, "enter")
+	if !strings.Contains(screen(m), "New file "+hs.paths.NFSConf) {
+		t.Fatalf("preview:\n%s", screen(m))
+	}
+	m, _ = press(t, m, "enter")
+	if !strings.Contains(m.modal.body, "create "+hs.paths.NFSConf) {
+		t.Fatalf("confirm: %s", m.modal.body)
+	}
+	m, cmd := press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	if m.apply.result.Failed {
+		t.Fatalf("apply failed: %+v", m.apply.result)
+	}
+	want := "rc-service nfs stop|rc-service --ifstarted rpc.statd restart|rc-service nfs start|exportfs -ra"
+	if got := strings.Join(hs.rec.Commands(), "|"); got != want {
+		t.Fatalf("commands %s", got)
+	}
+	if got := string(mustRead(t, hs.paths.NFSConf)); got != "[nfsd]\nvers3=n\nvers4=y\n" {
+		t.Fatalf("nfs.conf:\n%s", got)
+	}
+}
+
+func TestAlpineServicesAndInstall(t *testing.T) {
+	m, hs := newAppOn(t, devdata.Alpine, 110, 34)
+	m = openTab(t, m, tabServices)
+	s := screen(m)
+	for _, want := range []string{"nfs-utils", "running", "enabled"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("services screen missing %q", want)
+		}
+	}
+	// Stopping rpcbind stops nfs too on Alpine.
+	m.svcList.sel, m.svcList.btn = 1, 1
+	m, _ = press(t, m, "enter")
+	if m.modal == nil || !strings.Contains(m.modal.body, "rc-service rpcbind stop") ||
+		!strings.Contains(m.modal.body, "stops the NFS server too") {
+		t.Fatalf("modal %+v", m.modal)
+	}
+	m, _ = press(t, m, "esc")
+	m.svcList.sel, m.svcList.btn = 2, 4
+	m, _ = press(t, m, "enter")
+	m, cmd := press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	if got := strings.Join(hs.rec.Commands(), "|"); got != "rc-update del samba default" {
+		t.Fatalf("commands %s", got)
+	}
+	if !strings.Contains(screen(m), "disabled") {
+		t.Fatal("boot state not refreshed")
+	}
+
+	// Install from the NFS tab: apk, then enable and start.
+	hs.rec.Calls = nil
+	hs.rec.NotInstalled["nfs-utils"] = true
+	m.refreshServices()
+	m.reload()
+	m = openTab(t, m, tabNFS)
+	if !strings.Contains(screen(m), "Install nfs-utils") {
+		t.Fatalf("install button missing:\n%s", screen(m))
+	}
+	m, _ = press(t, m, "enter")
+	if m.modal == nil || !strings.Contains(m.modal.body, "apk add nfs-utils, then rc-update add nfs default and rc-service nfs start") {
+		t.Fatalf("install confirm: %+v", m.modal)
+	}
+	m, cmd = press(t, m, "right", "enter")
+	m = run(t, m, cmd)
+	want := "apk add --update-cache --wait 300 nfs-utils|rc-update add nfs default|rc-service nfs start"
+	if got := strings.Join(hs.rec.Commands(), "|"); got != want {
+		t.Fatalf("commands %s", got)
+	}
+	if !m.nfsInstalled() {
+		t.Fatal("NFS should show as installed")
+	}
+}
+
+func TestAlpineRenderFitsScreen(t *testing.T) {
+	for _, s := range [][2]int{{50, 14}, {80, 24}} {
+		w, h := s[0], s[1]
+		for tab := range numTabs {
+			m, _ := newAppOn(t, devdata.Alpine, w, h)
+			m.tab = tab
+			checkFits(t, "tab", m.render(), w, h)
+		}
+		m, _ := newAppOn(t, devdata.Alpine, w, h)
+		m = openTab(t, m, tabServices)
+		m.svcList.sel, m.svcList.btn = 1, 1
+		m, _ = press(t, m, "enter")
+		checkFits(t, "rpcbind stop confirm", m.render(), w, h)
+
+		m, hs := newAppOn(t, devdata.Alpine, w, h)
+		hs.rec.NotInstalled["samba"] = true
+		m.refreshServices()
+		m = openTab(t, m, tabSambaShares)
+		m, _ = press(t, m, "enter")
+		checkFits(t, "install confirm", m.render(), w, h)
+	}
 }

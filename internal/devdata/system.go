@@ -9,15 +9,17 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/LooseCannon0/sharemaster/internal/platform"
 	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
 
 // System stands in for the real machine in dev mode and tests. It answers
-// the read-only queries sharemaster makes (pdbedit, dpkg-query, systemctl
-// show) like a fresh Ubuntu server with Samba and the NFS server installed
-// and running, records every other command instead of running it, and
-// updates its answers to match (a stopped service shows as stopped, a user
-// added with useradd appears in the sample passwd file).
+// the read-only queries sharemaster makes (pdbedit; dpkg-query and systemctl
+// show on Ubuntu; apk info, rc-status, rc-update show and rc-service status
+// on Alpine) like a fresh server with Samba and the NFS server installed and
+// running, records every other command instead of running it, and updates
+// its answers to match (a stopped service shows as stopped, a user added
+// with useradd or adduser appears in the sample passwd file).
 type System struct {
 	sysops.Recorder
 	Etc string // sample /etc from Install
@@ -25,17 +27,24 @@ type System struct {
 	mu           sync.Mutex
 	SambaUsers   map[string]bool   // name → disabled
 	NotInstalled map[string]bool   // package names
-	Stopped      map[string]bool   // unit names
-	BootDisabled map[string]bool   // unit names
+	Stopped      map[string]bool   // systemd units or OpenRC services
+	BootDisabled map[string]bool   // systemd units or OpenRC services
 	Folders      map[string][2]int // folders made by mkdir/chown: path → uid, gid
 }
 
-// NewSystem returns a System using the sample files in etc, with one Samba
-// user, "ubuntu".
-func NewSystem(etc string) *System {
+// openrcServices are the OpenRC services the fake rc-status lists.
+var openrcServices = []string{"networking", "rpcbind", "rpc.statd", "nfs", "samba"}
+
+// NewSystem returns a System using the sample files in etc. On Ubuntu it has
+// one Samba user, "ubuntu" (the stock passwd has that user).
+func NewSystem(etc string, family platform.Family) *System {
+	users := map[string]bool{"ubuntu": false}
+	if family == platform.Alpine {
+		users = map[string]bool{}
+	}
 	return &System{
 		Etc:          etc,
-		SambaUsers:   map[string]bool{"ubuntu": false},
+		SambaUsers:   users,
 		NotInstalled: map[string]bool{},
 		Stopped:      map[string]bool{},
 		BootDisabled: map[string]bool{},
@@ -57,6 +66,27 @@ func (s *System) Run(stdin, name string, args ...string) (string, error) {
 		if len(args) > 0 && args[0] == "show" {
 			defer s.mu.Unlock()
 			return s.show(args), nil
+		}
+	case "apk":
+		if len(args) > 0 && args[0] == "info" {
+			defer s.mu.Unlock()
+			return s.apkInfo(args)
+		}
+	case "rc-status":
+		defer s.mu.Unlock()
+		return s.rcStatus(), nil
+	case "rc-update":
+		if len(args) > 0 && args[0] == "show" {
+			defer s.mu.Unlock()
+			return s.rcUpdate(), nil
+		}
+	case "rc-service":
+		if len(args) == 2 && args[1] == "status" {
+			defer s.mu.Unlock()
+			if s.Stopped[args[0]] {
+				return " * status: stopped\n", fmt.Errorf("rc-service: exit status 3")
+			}
+			return " * status: started\n", nil
 		}
 	}
 	s.mu.Unlock()
@@ -116,6 +146,45 @@ func (s *System) show(args []string) string {
 	return strings.Join(blocks, "\n")
 }
 
+func (s *System) apkInfo(args []string) (string, error) {
+	var b strings.Builder
+	var err error
+	for _, a := range args[1:] {
+		switch {
+		case strings.HasPrefix(a, "-"):
+		case s.NotInstalled[a]:
+			err = fmt.Errorf("apk: exit status 1")
+		default:
+			b.WriteString(a + "\n")
+		}
+	}
+	return b.String(), err
+}
+
+func (s *System) rcStatus() string {
+	var b strings.Builder
+	for _, u := range openrcServices {
+		state := "started"
+		if s.Stopped[u] {
+			state = "stopped"
+		}
+		fmt.Fprintf(&b, " %-65s [  %s  ]\n", u, state)
+	}
+	return b.String()
+}
+
+func (s *System) rcUpdate() string {
+	var b strings.Builder
+	for _, u := range openrcServices {
+		level := "default"
+		if s.BootDisabled[u] {
+			level = ""
+		}
+		fmt.Fprintf(&b, "%25s | %s\n", u, level)
+	}
+	return b.String()
+}
+
 // apply updates the fake state after a recorded command.
 func (s *System) apply(name string, args []string) error {
 	last := ""
@@ -152,8 +221,27 @@ func (s *System) apply(name string, args []string) error {
 		case slices.Contains(args, "-x"):
 			delete(s.SambaUsers, last)
 		}
-	case "env": // env DEBIAN_FRONTEND=noninteractive apt-get install -y -q pkg
+	case "rc-service": // rc-service [--ifstarted] name verb
+		if len(args) < 2 {
+			return nil
+		}
+		name := args[len(args)-2]
+		if last != "reload" && !(args[0] == "--ifstarted" && s.Stopped[name]) {
+			s.Stopped[name] = last == "stop"
+		}
+	case "rc-update": // rc-update add|del name runlevel...
+		if len(args) >= 2 {
+			s.BootDisabled[args[1]] = args[0] == "del"
+		}
+	case "env", "apk": // env DEBIAN_FRONTEND=noninteractive apt-get install ... pkg; apk add ... pkg
 		delete(s.NotInstalled, last)
+	case "addgroup": // addgroup -g N -- name (or addgroup -- user group: nothing to record)
+		if gid := flag(args, "-g"); gid != "" {
+			return s.appendLine("group", fmt.Sprintf("%s:x:%s:", last, gid))
+		}
+	case "adduser": // adduser -D -H -s shell -u N -G group -- name
+		gid := s.lookupGID(flag(args, "-G"))
+		return s.appendLine("passwd", fmt.Sprintf("%s:x:%s:%s::/home/%s:/sbin/nologin", last, flag(args, "-u"), gid, last))
 	case "groupadd": // groupadd --gid N -- name
 		return s.appendLine("group", fmt.Sprintf("%s:x:%s:", last, flag(args, "--gid")))
 	case "useradd": // useradd ... --uid N --gid G -- name

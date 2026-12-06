@@ -20,7 +20,8 @@ const (
 )
 
 // Range of IDs for regular accounts on Ubuntu (UID_MIN/UID_MAX in
-// /etc/login.defs).
+// /etc/login.defs). Alpine's busybox adduser also starts regular accounts
+// at 1000.
 const (
 	MinID = 1000
 	MaxID = 59999

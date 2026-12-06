@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/LooseCannon0/sharemaster/internal/backup"
+	"github.com/LooseCannon0/sharemaster/internal/platform"
 )
 
 // Step is one line of the Apply result screen.
@@ -62,6 +63,13 @@ func Apply(plan *Plan, env Env) Result {
 	// Refuse if a file changed since the preview.
 	for _, f := range plan.Files {
 		cur, err := os.ReadFile(f.Path)
+		if f.New {
+			if err == nil {
+				res.step("Check "+f.Path, ErrStale)
+				return res
+			}
+			continue
+		}
 		if err != nil {
 			res.step("Read "+f.Path, err)
 			return res
@@ -74,6 +82,9 @@ func Apply(plan *Plan, env Env) Result {
 
 	// 2. Backups.
 	for _, f := range plan.Files {
+		if f.New {
+			continue
+		}
 		b, err := backup.Create(f.Path, now())
 		if res.step("Back up "+f.Path+" to "+b, err) != nil {
 			return res
@@ -83,7 +94,7 @@ func Apply(plan *Plan, env Env) Result {
 	// 3. Write.
 	var written []FileChange
 	for _, f := range plan.Files {
-		err := writeLike(f.Path, f.After)
+		err := write(f, f.After)
 		if res.step("Write "+f.Path, err) != nil {
 			rollback(&res, written, plan, env)
 			return res
@@ -111,35 +122,64 @@ func Apply(plan *Plan, env Env) Result {
 	return res
 }
 
-func writeLike(path, content string) error {
-	info, err := os.Stat(path)
+// write replaces a file, keeping its mode and owner. A new file gets mode
+// 0644, like the config files the distros ship.
+func write(f FileChange, content string) error {
+	if f.New {
+		return backup.WriteFileMode(f.Path, []byte(content), 0o644)
+	}
+	info, err := os.Stat(f.Path)
 	if err != nil {
 		return err
 	}
-	return backup.WriteFileLike(path, []byte(content), info)
+	return backup.WriteFileLike(f.Path, []byte(content), info)
 }
 
 func reload(res *Result, plan *Plan, env Env) error {
-	run := func(cmd []string) error {
+	run := func(cmd ...string) error {
 		_, err := env.Run.Run("", cmd[0], cmd[1:]...)
 		return res.step("Run: "+strings.Join(cmd, " "), err)
 	}
+	alpine := env.Family == platform.Alpine
 	if plan.ReloadSamba {
-		if err := run(cmdReloadSamba); err != nil {
+		cmd := []string{"systemctl", "try-reload-or-restart", "smbd.service"}
+		if alpine {
+			cmd = []string{"rc-service", "--ifstarted", "samba", "reload"}
+		}
+		if err := run(cmd...); err != nil {
 			return err
 		}
 	}
 	if plan.RestartNFS {
-		if err := run(cmdRestartNFS); err != nil {
+		if err := restartNFS(env, run); err != nil {
 			return err
 		}
 	}
 	if plan.ReexportNFS || plan.RestartNFS {
-		if err := run(cmdReexport); err != nil {
+		if err := run("exportfs", "-ra"); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// restartNFS restarts the NFS server and rpc.statd, if running, so they read
+// the new nfs.conf (statd also sets the lockd ports from it).
+func restartNFS(env Env, run func(cmd ...string) error) error {
+	if env.Family != platform.Alpine {
+		return run("systemctl", "try-restart", "nfs-server.service", "rpc-statd.service")
+	}
+	// OpenRC restarts nfs in the background when rpc.statd, which nfs needs,
+	// restarts. Stop nfs first and start it again once statd is back, so
+	// each step has finished before the next.
+	if _, err := env.Run.Run("", "rc-service", "nfs", "status"); err != nil {
+		return run("rc-service", "--ifstarted", "rpc.statd", "restart") // nfs is not running
+	}
+	if err := run("rc-service", "nfs", "stop"); err != nil {
+		return err
+	}
+	err := run("rc-service", "--ifstarted", "rpc.statd", "restart")
+	return errors.Join(err, run("rc-service", "nfs", "start"))
 }
 
 // rollback restores every written file to its pre-apply content and reloads
@@ -150,7 +190,13 @@ func rollback(res *Result, written []FileChange, plan *Plan, env Env) {
 	}
 	ok := true
 	for _, f := range written {
-		if res.step("Restore "+f.Path, writeLike(f.Path, f.Before)) != nil {
+		desc, err := "Restore "+f.Path, error(nil)
+		if f.New {
+			desc, err = "Remove "+f.Path+" (it did not exist before)", os.Remove(f.Path)
+		} else {
+			err = write(f, f.Before)
+		}
+		if res.step(desc, err) != nil {
 			ok = false
 		}
 	}

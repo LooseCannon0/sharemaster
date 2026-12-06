@@ -89,7 +89,7 @@ func (m *Model) newUser(name string, groups []string) (sysops.CreateUser, error)
 	if err != nil {
 		return sysops.CreateUser{}, err
 	}
-	cu := sysops.CreateUser{Name: name, UID: id, Groups: groups}
+	cu := sysops.CreateUser{Name: name, UID: id, Groups: groups, Family: m.env.Changes.Family}
 	if _, ok := m.data.accts.Group(name); ok {
 		cu.Group = name
 	}

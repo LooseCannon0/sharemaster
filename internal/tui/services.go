@@ -6,6 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/LooseCannon0/sharemaster/internal/platform"
 	"github.com/LooseCannon0/sharemaster/internal/services"
 )
 
@@ -29,19 +30,23 @@ type svcDoneMsg struct {
 	install  bool     // config files may have appeared: reload them
 }
 
+func (m *Model) svcMgr() services.Manager {
+	return services.Manager{Family: m.env.Changes.Family, Run: m.env.Changes.Run}
+}
+
 // refreshServices reads the service states.
 func (m *Model) refreshServices() {
 	if m.env.Changes.Run == nil {
 		return
 	}
-	m.svc, m.svcErr = services.Query(m.env.Changes.Run)
+	m.svc, m.svcErr = m.svcMgr().Query()
 }
 
-// installed reports whether a package is installed. Without service
-// information (no runner) it trusts the config files.
-func (m *Model) installed(pkg string) bool {
+// installed reports whether a service's package is installed. Without
+// service information (no runner) it trusts the config files.
+func (m *Model) installed(k services.Key) bool {
 	for _, s := range m.svc {
-		if s.Package == pkg {
+		if s.Key == k {
 			return s.Installed
 		}
 	}
@@ -104,7 +109,7 @@ func (m *Model) servicesKey(key string) tea.Cmd {
 			if s.Installed {
 				m.flash = s.Package + " is already installed"
 			} else {
-				m.confirmInstall(s.Package)
+				m.confirmInstall(s.Key)
 			}
 		case !s.Installed:
 			m.flash = s.Name + " is not installed. Use Install first."
@@ -139,8 +144,8 @@ func (m *Model) confirmService(s services.Status, v services.Verb) {
 			return
 		}
 		effect = "Clients lose access to the shares until it is started again."
-		if s.Package == "rpcbind" {
-			effect = "NFSv3 clients cannot mount while rpcbind is stopped. NFSv4 is not affected."
+		if s.StopNote != "" {
+			effect = s.StopNote
 		}
 	case services.Restart:
 		effect = "Connected clients are cut off for a moment and usually reconnect by themselves."
@@ -158,24 +163,37 @@ func (m *Model) confirmService(s services.Status, v services.Verb) {
 		effect = "It keeps running until it is stopped or the server restarts."
 	}
 	t := verbText[v]
-	body := fmt.Sprintf("Runs: systemctl %s %s\n\n%s", v, strings.Join(s.Units, " "), effect)
+	var cmds []string
+	for _, c := range m.svcMgr().Commands(s, v) {
+		cmds = append(cmds, strings.Join(c, " "))
+	}
+	body := "Runs: " + strings.Join(cmds, "; ") + "\n\n" + effect
 	m.modal = newConfirm(fmt.Sprintf(t.title, s.Name), body, t.yes, "Cancel",
 		func(m *Model) tea.Cmd {
 			return m.runSystem(fmt.Sprintf(t.busy, s.Name), false, fmt.Sprintf(t.done, s.Name),
-				func() error { return services.Control(m.env.Changes.Run, s.Service, v) })
+				func() error { return m.svcMgr().Control(s, v) })
 		})
 }
 
-func (m *Model) confirmInstall(pkg string) {
-	s, _ := services.Find(pkg)
-	m.modal = newConfirm("Install "+pkg+"?",
-		"Runs: apt-get update, then apt-get install "+pkg+"\n\n"+
-			"This downloads packages from the Ubuntu archive and can take a few minutes. "+
-			s.Name+" starts with Ubuntu's default settings; sharemaster's changes still go through Apply.",
+func (m *Model) confirmInstall(k services.Key) {
+	s := m.svcMgr().Find(k)
+	runs := "apt-get update, then apt-get install " + s.Package
+	from := "the Ubuntu archive"
+	distro := "Ubuntu"
+	if m.env.Changes.Family == platform.Alpine {
+		runs = fmt.Sprintf("apk add %s, then rc-update add %s default and rc-service %s start", s.Package, s.Unit, s.Unit)
+		from = "the Alpine repositories"
+		distro = "Alpine"
+	}
+	m.modal = newConfirm("Install "+s.Package+"?",
+		"Runs: "+runs+"\n\n"+
+			"This downloads packages from "+from+" and can take a few minutes. "+
+			s.Name+" starts now and at every boot, with "+distro+"'s default settings; "+
+			"sharemaster's changes still go through Apply.",
 		"Install", "Cancel",
 		func(m *Model) tea.Cmd {
-			return m.runSystem("Installing "+pkg+" (this can take a few minutes)…", true,
-				pkg+" installed", func() error { return services.Install(m.env.Changes.Run, pkg) })
+			return m.runSystem("Installing "+s.Package+" (this can take a few minutes)…", true,
+				s.Package+" installed", func() error { return m.svcMgr().Install(k) })
 		})
 }
 
@@ -207,18 +225,18 @@ func (m *Model) svcDone(msg svcDoneMsg) {
 
 // notInstalled is shown on the NFS and Samba tabs before the package is
 // installed: a short note and an Install button.
-func (m *Model) notInstalled(title, pkg string, w int, focused bool) string {
-	s, _ := services.Find(pkg)
+func (m *Model) notInstalled(title string, k services.Key, w int, focused bool) string {
+	s := m.svcMgr().Find(k)
 	lines := []string{styleTitle.Render(title), ""}
-	lines = append(lines, wrap(s.Name+" is not installed (package "+pkg+"). Install it to get started.", w)...)
+	lines = append(lines, wrap(s.Name+" is not installed (package "+s.Package+"). Install it to get started.", w)...)
 	lines = append(lines, "")
-	lines = append(lines, buttonRow([]string{"Install " + pkg}, 0, focused, w)...)
+	lines = append(lines, buttonRow([]string{"Install " + s.Package}, 0, focused, w)...)
 	return strings.Join(lines, "\n")
 }
 
-func (m *Model) notInstalledKey(key, pkg string) tea.Cmd {
+func (m *Model) notInstalledKey(key string, k services.Key) tea.Cmd {
 	if key == "enter" || key == "space" {
-		m.confirmInstall(pkg)
+		m.confirmInstall(k)
 	}
 	return nil
 }

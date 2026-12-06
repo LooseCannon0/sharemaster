@@ -2,15 +2,18 @@
 .SH NAME
 sharemaster \- terminal UI for NFS exports, Samba shares and Samba users
 .SH SYNOPSIS
-.B sudo sharemaster
+.B sharemaster
 .RB [ \-\-version ]
 .SH DESCRIPTION
 .B sharemaster
 manages NFS exports, Samba shares and Samba users on an Ubuntu 24.04 or
-26.04 server (or a distribution based on one of them). It edits the normal
-configuration files of the
-.B nfs-kernel-server
-and
+26.04 server (or a distribution based on one of them) or an Alpine Linux
+3.22 to 3.25 server. It must run as root. It edits the normal configuration
+files of the NFS server
+.RB ( nfs-kernel-server
+on Ubuntu,
+.B nfs-utils
+on Alpine) and
 .B samba
 packages and leaves comments and hand-written lines alone.
 .PP
@@ -24,7 +27,8 @@ writes the files and reloads the services. If a reload fails, the old files
 are put back.
 .PP
 Service start, stop and restart, and installing the NFS or Samba server
-package, run straight away after a confirmation.
+package, run straight away after a confirmation. On Alpine, installing also
+adds the service to the default runlevel and starts it.
 .SH KEYS
 Arrow keys move, Tab and Shift+Tab switch between the tab bar, the main panel
 and the Apply button, Enter or Space activates, Esc goes back and Ctrl+C
@@ -37,7 +41,8 @@ NFS exports. Files in
 are shown but not changed.
 .TP
 .I /etc/nfs.conf
-NFS versions and the fixed NFSv3 ports.
+NFS versions and the fixed NFSv3 ports. Alpine does not ship this file;
+sharemaster creates it when needed.
 .TP
 .I /etc/samba/smb.conf
 Samba shares.

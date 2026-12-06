@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/LooseCannon0/sharemaster/internal/platform"
 )
 
 // Phase says when an action runs relative to the config file writes.
@@ -35,7 +37,7 @@ var (
 )
 
 // ValidUserName reports whether name is acceptable to useradd on Ubuntu with
-// its default settings.
+// its default settings (busybox adduser on Alpine accepts more).
 func ValidUserName(name string) bool {
 	return len(name) <= 32 && userRe.MatchString(name)
 }
@@ -43,13 +45,14 @@ func ValidUserName(name string) bool {
 // CreateUser creates a Linux account that cannot log in (for Samba users and
 // shared accounts) with exactly the given UID, so NFS exports can refer to it
 // before it exists. Its primary group is a new group of the same name with
-// GID = UID (created first with groupadd), unless Group names an existing
-// group to use instead.
+// GID = UID (created first), unless Group names an existing group to use
+// instead.
 type CreateUser struct {
 	Name   string
 	UID    int
 	Group  string   // existing primary group; "" creates a same-name group
 	Groups []string // supplementary groups
+	Family platform.Family
 }
 
 func (a CreateUser) Describe() string {
@@ -85,6 +88,9 @@ func (a CreateUser) Run(r Runner) error {
 	if err := a.Check(); err != nil {
 		return err
 	}
+	if a.Family == platform.Alpine {
+		return a.runBusybox(r)
+	}
 	id := strconv.Itoa(a.UID)
 	group := a.Group
 	if group == "" {
@@ -102,6 +108,39 @@ func (a CreateUser) Run(r Runner) error {
 			r.Run("", "groupdel", "--", a.Name) // best effort: do not leave the group behind
 		}
 		return err
+	}
+	return nil
+}
+
+// runBusybox creates the account with Alpine's busybox addgroup and
+// adduser. adduser cannot add supplementary groups, so addgroup adds each
+// one afterwards.
+func (a CreateUser) runBusybox(r Runner) error {
+	id := strconv.Itoa(a.UID)
+	group := a.Group
+	if group == "" {
+		if _, err := r.Run("", "addgroup", "-g", id, "--", a.Name); err != nil {
+			return err
+		}
+		group = a.Name
+	}
+	// -D: no password (locked), -H: no home folder.
+	_, err := r.Run("", "adduser", "-D", "-H", "-s", "/sbin/nologin", "-u", id, "-G", group, "--", a.Name)
+	if err != nil {
+		if a.Group == "" {
+			r.Run("", "delgroup", "--", a.Name) // best effort: do not leave the group behind
+		}
+		return err
+	}
+	for _, g := range a.Groups {
+		if _, err := r.Run("", "addgroup", "--", a.Name, g); err != nil {
+			// deluser also deletes the group named after the user, so only
+			// undo when that group is the one created above.
+			if a.Group == "" {
+				r.Run("", "deluser", a.Name) // busybox deluser does not accept "--"
+			}
+			return err
+		}
 	}
 	return nil
 }

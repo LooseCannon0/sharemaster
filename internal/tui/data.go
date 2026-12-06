@@ -11,6 +11,7 @@ import (
 	"github.com/LooseCannon0/sharemaster/internal/changes"
 	"github.com/LooseCannon0/sharemaster/internal/exports"
 	"github.com/LooseCannon0/sharemaster/internal/sambaconf"
+	"github.com/LooseCannon0/sharemaster/internal/services"
 )
 
 // snapshot is the system as the screens show it: the live files with every
@@ -55,11 +56,11 @@ func fileExists(p string) bool {
 }
 
 func (m *Model) nfsInstalled() bool {
-	return m.data.err == nil && m.installed("nfs-kernel-server") && fileExists(m.env.Changes.Paths.Exports)
+	return m.data.err == nil && m.installed(services.NFS) && fileExists(m.env.Changes.Paths.Exports)
 }
 
 func (m *Model) sambaInstalled() bool {
-	return m.data.err == nil && m.installed("samba") && m.data.live != nil && m.data.live.Samba != nil
+	return m.data.err == nil && m.installed(services.Samba) && m.data.live != nil && m.data.live.Samba != nil
 }
 
 // Row status shown in the list's last column.

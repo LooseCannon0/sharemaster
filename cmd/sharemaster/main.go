@@ -22,14 +22,21 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-// devEnvVar, when set to "1", skips the distro and root checks so the UI can
-// be developed on any machine. Intentionally not documented in --help.
+// devEnvVar, when set to "1" (Ubuntu 24.04) or "alpine" (Alpine 3.25),
+// skips the distro and root checks and runs on that release's sample files,
+// so the UI can be developed on any machine. Intentionally not documented in
+// --help.
 const devEnvVar = "SHAREMASTER_DEV"
+
+var devReleases = map[string]struct{ stock, label string }{
+	"1":      {devdata.Ubuntu24, "Ubuntu 24.04"},
+	"alpine": {devdata.Alpine, "Alpine 3.25"},
+}
 
 func main() {
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: sudo sharemaster [--version]\n\n"+
-			"Terminal UI for managing NFS exports, Samba shares and Samba users.\n"+
+		fmt.Fprintf(os.Stderr, "Usage: sharemaster [--version]\n\n"+
+			"Terminal UI for managing NFS exports, Samba shares and Samba users. Run it as root.\n"+
 			"Supported: %s.\n", platform.SupportedSummary())
 	}
 	showVersion := flag.Bool("version", false, "print version and exit")
@@ -43,13 +50,13 @@ func main() {
 		os.Exit(2)
 	}
 
-	env, err := checkEnvironment()
+	env, family, err := checkEnvironment()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sharemaster:", err)
 		os.Exit(1)
 	}
 
-	devDir, err := wireSystem(&env)
+	devDir, err := wireSystem(&env, family)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sharemaster:", err)
 		os.Exit(1)
@@ -68,9 +75,10 @@ func main() {
 // wireSystem connects the app to the real system, or in dev mode to stock
 // sample files in a temp folder with every command recorded instead of run.
 // It returns the dev mode folder ("" otherwise).
-func wireSystem(env *tui.Env) (devDir string, err error) {
+func wireSystem(env *tui.Env, family platform.Family) (devDir string, err error) {
 	env.Folder = sysops.FolderOwner
 	env.Changes = changes.Env{
+		Family:   family,
 		Paths:    changes.DefaultPaths(),
 		Run:      sysops.Exec{},
 		Testparm: sambaconf.Testparm,
@@ -83,12 +91,12 @@ func wireSystem(env *tui.Env) (devDir string, err error) {
 	if err != nil {
 		return "", err
 	}
-	etc, err := devdata.Install(devDir)
+	etc, err := devdata.Install(devDir, devReleases[os.Getenv(devEnvVar)].stock)
 	if err != nil {
 		return "", err
 	}
 	env.Changes.Paths = changes.PathsUnder(etc)
-	sys := devdata.NewSystem(etc)
+	sys := devdata.NewSystem(etc, family)
 	env.Changes.Run = sys
 	env.Folder = sys.Folder
 	if _, err := exec.LookPath(sambaconf.TestparmBin); err != nil {
@@ -99,26 +107,29 @@ func wireSystem(env *tui.Env) (devDir string, err error) {
 
 // checkEnvironment refuses to start on unsupported distros or without root,
 // unless dev mode is on.
-func checkEnvironment() (tui.Env, error) {
-	env := tui.Env{Version: version, DevMode: os.Getenv(devEnvVar) == "1"}
+func checkEnvironment() (tui.Env, platform.Family, error) {
+	env := tui.Env{Version: version}
+	if dev, ok := devReleases[os.Getenv(devEnvVar)]; ok {
+		env.DevMode = true
+		env.DistroLabel = dev.label
+		return env, devdata.Family(dev.stock), nil
+	}
 
 	distro, err := platform.LoadOSRelease(platform.DefaultOSReleasePath)
-	if err != nil && !env.DevMode {
-		return env, fmt.Errorf("cannot identify this system (%v).\nSupported: %s", err, platform.SupportedSummary())
+	if err != nil {
+		return env, "", fmt.Errorf("cannot identify this system (%v).\nSupported: %s", err, platform.SupportedSummary())
 	}
 	env.DistroLabel = distro.Label()
-	if env.DistroLabel == "" {
-		env.DistroLabel = "unknown system"
-	}
-	if env.DevMode {
-		return env, nil
-	}
-
-	if _, ok := distro.Base(); !ok {
-		return env, fmt.Errorf("%s is not supported.\nSupported: %s", env.DistroLabel, platform.SupportedSummary())
+	rel, ok := distro.Release()
+	if !ok {
+		return env, "", fmt.Errorf("%s is not supported.\nSupported: %s", env.DistroLabel, platform.SupportedSummary())
 	}
 	if os.Geteuid() != 0 {
-		return env, fmt.Errorf("must be run as root. Try: sudo sharemaster")
+		hint := "sudo sharemaster"
+		if rel.Family == platform.Alpine {
+			hint = "doas sharemaster, or log in as root"
+		}
+		return env, "", fmt.Errorf("must be run as root. Try: %s", hint)
 	}
-	return env, nil
+	return env, rel.Family, nil
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/LooseCannon0/sharemaster/internal/defaults"
 	"github.com/LooseCannon0/sharemaster/internal/exports"
 	"github.com/LooseCannon0/sharemaster/internal/nfsconf"
+	"github.com/LooseCannon0/sharemaster/internal/services"
 	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
 
@@ -28,14 +29,11 @@ const (
 
 func (m *Model) renderNFS(w, h int, focused bool) string {
 	if !m.nfsInstalled() {
-		return m.notInstalled("NFS exports", "nfs-kernel-server", w, focused)
+		return m.notInstalled("NFS exports", services.NFS, w, focused)
 	}
 	rows := m.nfsRows()
-	summary := ""
-	if c := m.data.cand.NFS; c != nil {
-		v3, v4 := c.Versions()
-		summary = "NFSv3 " + onOff(v3) + " · NFSv4 " + onOff(v4)
-	}
+	v3, v4 := m.data.cand.NFS.Versions()
+	summary := "NFSv3 " + onOff(v3) + " · NFSv4 " + onOff(v4)
 	clientsW := max(10, (w-2-6-12-3)*2/5)
 	pathW := max(8, w-2-clientsW-6-12-3)
 	table := func(th int) []string {
@@ -97,7 +95,7 @@ func rwro(readOnly bool) string {
 
 func (m *Model) nfsKey(key string) tea.Cmd {
 	if !m.nfsInstalled() {
-		return m.notInstalledKey(key, "nfs-kernel-server")
+		return m.notInstalledKey(key, services.NFS)
 	}
 	rows := m.nfsRows()
 	switch key {
@@ -370,10 +368,6 @@ func (m *Model) saveExport() tea.Cmd {
 }
 
 func (m *Model) openVersionsForm() {
-	if m.data.cand.NFS == nil {
-		m.flash = "/etc/nfs.conf not found"
-		return
-	}
 	v3, v4 := m.data.cand.NFS.Versions()
 	p := nfsconf.PinnedPorts
 	f := newForm("NFS versions",
@@ -401,9 +395,6 @@ func (m *Model) saveVersions() tea.Cmd {
 	m.queue(changes.Change{
 		Summary: fmt.Sprintf("NFS versions: v3 %s, v4 %s", onOff(v3), onOff(v4)),
 		Edit: func(c *changes.Configs) error {
-			if c.NFS == nil {
-				return fmt.Errorf("/etc/nfs.conf not found")
-			}
 			return c.NFS.SetVersions(v3, v4)
 		},
 	})

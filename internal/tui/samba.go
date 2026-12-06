@@ -15,6 +15,7 @@ import (
 	"github.com/LooseCannon0/sharemaster/internal/defaults"
 	"github.com/LooseCannon0/sharemaster/internal/ini"
 	"github.com/LooseCannon0/sharemaster/internal/sambaconf"
+	"github.com/LooseCannon0/sharemaster/internal/services"
 )
 
 var smbButtons = []string{"New share", "Edit", "Delete"}
@@ -29,7 +30,7 @@ var errNoSamba = errors.New("Samba is not installed (/etc/samba/smb.conf not fou
 
 func (m *Model) renderSamba(w, h int, focused bool) string {
 	if !m.sambaInstalled() {
-		return m.notInstalled("Samba shares", "samba", w, focused)
+		return m.notInstalled("Samba shares", services.Samba, w, focused)
 	}
 	rows := m.smbRows()
 	nameW := max(8, (w-2-6-6-10-4)/3)
@@ -57,7 +58,7 @@ func (m *Model) renderSamba(w, h int, focused bool) string {
 
 func (m *Model) smbKey(key string) tea.Cmd {
 	if !m.sambaInstalled() {
-		return m.notInstalledKey(key, "samba")
+		return m.notInstalledKey(key, services.Samba)
 	}
 	rows := m.smbRows()
 	switch key {

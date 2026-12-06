@@ -114,6 +114,16 @@ func Prune(path string, keep int) error {
 // writes to a temporary file in the same folder and renames it into place,
 // so dest is never left half-written.
 func WriteFileLike(dest string, data []byte, info os.FileInfo) error {
+	return writeAtomic(dest, data, func(tmp string) error { return CopyAttrs(tmp, info) })
+}
+
+// WriteFileMode writes a new file the same way, with mode perm and the
+// current user as owner.
+func WriteFileMode(dest string, data []byte, perm os.FileMode) error {
+	return writeAtomic(dest, data, func(tmp string) error { return os.Chmod(tmp, perm) })
+}
+
+func writeAtomic(dest string, data []byte, attrs func(tmp string) error) error {
 	tmp, err := os.CreateTemp(filepath.Dir(dest), "."+filepath.Base(dest)+".sharemaster-*")
 	if err != nil {
 		return err
@@ -132,7 +142,7 @@ func WriteFileLike(dest string, data []byte, info os.FileInfo) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := CopyAttrs(tmpName, info); err != nil {
+	if err := attrs(tmpName); err != nil {
 		return err
 	}
 	return os.Rename(tmpName, dest)

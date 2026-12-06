@@ -1,7 +1,8 @@
 //go:build integration
 
 // Package integration runs sharemaster's system commands against a real
-// Ubuntu machine. Run it as root in a throwaway container or VM only:
+// Ubuntu or Alpine machine. Run it as root in a throwaway container or VM
+// only (Samba must be installed, running and enabled at boot):
 //
 //	go test -c -tags integration -o sm-integration.test ./internal/integration
 //	sudo ./sm-integration.test -test.v
@@ -12,30 +13,43 @@ import (
 	"testing"
 
 	"github.com/LooseCannon0/sharemaster/internal/accounts"
+	"github.com/LooseCannon0/sharemaster/internal/platform"
 	"github.com/LooseCannon0/sharemaster/internal/services"
 	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
 
-var run = sysops.Exec{}
+var (
+	run    = sysops.Exec{}
+	family = detect()
+	mgr    = services.Manager{Family: family, Run: run}
+)
 
-func state(t *testing.T, pkg string) services.Status {
+func detect() platform.Family {
+	d, _ := platform.LoadOSRelease(platform.DefaultOSReleasePath)
+	r, ok := d.Release()
+	if !ok {
+		panic("unsupported system: " + d.Label())
+	}
+	return r.Family
+}
+
+func state(t *testing.T, k services.Key) services.Status {
 	t.Helper()
-	st, err := services.Query(run)
+	st, err := mgr.Query()
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
 	for _, s := range st {
-		if s.Package == pkg {
+		if s.Key == k {
 			return s
 		}
 	}
-	t.Fatalf("no %s", pkg)
+	t.Fatalf("no %s", k)
 	return services.Status{}
 }
 
 func TestServiceControl(t *testing.T) {
-	smb, _ := services.Find("samba")
-	if s := state(t, "samba"); !s.Installed || !s.Running() || s.Boot != "enabled" {
+	if s := state(t, services.Samba); !s.Installed || !s.Running() || s.Boot != "enabled" {
 		t.Fatalf("expected running and enabled: %+v", s)
 	}
 	steps := []struct {
@@ -49,41 +63,72 @@ func TestServiceControl(t *testing.T) {
 		{services.Restart, services.Status.Running},
 	}
 	for _, st := range steps {
-		if err := services.Control(run, smb, st.v); err != nil {
+		if err := mgr.Control(state(t, services.Samba), st.v); err != nil {
 			t.Fatalf("%s: %v", st.v, err)
 		}
-		if s := state(t, "samba"); !st.check(s) {
+		if s := state(t, services.Samba); !st.check(s) {
 			t.Fatalf("after %s: %+v", st.v, s)
 		}
 	}
-	rpc, _ := services.Find("rpcbind")
 	for _, v := range []services.Verb{services.Stop, services.Start} {
-		if err := services.Control(run, rpc, v); err != nil {
+		if err := mgr.Control(state(t, services.RPCBind), v); err != nil {
 			t.Fatalf("rpcbind %s: %v", v, err)
 		}
 	}
-	if s := state(t, "rpcbind"); !s.Running() {
+	if s := state(t, services.RPCBind); !s.Running() {
 		t.Fatalf("rpcbind: %+v", s)
 	}
 }
 
+// Disabling a service that an admin put in another runlevel removes it from
+// that runlevel too (OpenRC only).
+func TestDisableOtherRunlevel(t *testing.T) {
+	if family != platform.Alpine {
+		t.Skip("OpenRC only")
+	}
+	if _, err := run.Run("", "rc-update", "add", "rpcbind", "boot"); err != nil {
+		t.Fatal(err)
+	}
+	if s := state(t, services.RPCBind); s.Boot != "enabled" {
+		t.Fatalf("%+v", s)
+	}
+	if err := mgr.Control(state(t, services.RPCBind), services.Disable); err != nil {
+		t.Fatal(err)
+	}
+	if s := state(t, services.RPCBind); s.Boot != "disabled" {
+		t.Fatalf("%+v", s)
+	}
+}
+
+// TestInstall removes and reinstalls a package. Ubuntu uses the NFS server
+// (its start failing in a container does not fail apt). Alpine uses Samba:
+// Install also starts the service there, and the NFS server cannot start in
+// a container.
 func TestInstall(t *testing.T) {
 	if os.Getenv("SM_TEST_INSTALL") == "" {
-		t.Skip("set SM_TEST_INSTALL=1 to remove and reinstall nfs-kernel-server")
+		t.Skip("set SM_TEST_INSTALL=1 to remove and reinstall a package")
 	}
-	if _, err := run.Run("", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "remove", "-y", "-q", "nfs-kernel-server"); err != nil {
+	k, remove, file := services.NFS, []string{"env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "remove", "-y", "-q", "nfs-kernel-server"}, "/etc/exports"
+	if family == platform.Alpine {
+		k, remove, file = services.Samba, []string{"apk", "del", "samba"}, "/etc/samba/smb.conf"
+	}
+	if _, err := run.Run("", remove[0], remove[1:]...); err != nil {
 		t.Fatal(err)
 	}
-	if s := state(t, "nfs-kernel-server"); s.Installed {
+	if s := state(t, k); s.Installed {
 		t.Fatalf("still installed: %+v", s)
 	}
-	if err := services.Install(run, "nfs-kernel-server"); err != nil {
+	if err := mgr.Install(k); err != nil {
 		t.Fatal(err)
 	}
-	if s := state(t, "nfs-kernel-server"); !s.Installed {
+	s := state(t, k)
+	if !s.Installed {
 		t.Fatalf("not installed: %+v", s)
 	}
-	if _, err := os.Stat("/etc/exports"); err != nil {
+	if family == platform.Alpine && (!s.Running() || s.Boot != "enabled") {
+		t.Fatalf("should be started and enabled: %+v", s)
+	}
+	if _, err := os.Stat(file); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -91,9 +136,13 @@ func TestInstall(t *testing.T) {
 func TestSambaUserLifecycle(t *testing.T) {
 	db, _ := accounts.Load(accounts.DefaultPasswd, accounts.DefaultGroup)
 	id, _ := db.FreeID()
-	run.Run("", "groupadd", "--gid", "1777", "--", "smtestgrp")
+	if family == platform.Alpine {
+		run.Run("", "addgroup", "-g", "1777", "--", "smtestgrp")
+	} else {
+		run.Run("", "groupadd", "--gid", "1777", "--", "smtestgrp")
+	}
 	steps := []sysops.Action{
-		sysops.CreateUser{Name: "smtest", UID: id, Groups: []string{"smtestgrp"}},
+		sysops.CreateUser{Name: "smtest", UID: id, Groups: []string{"smtestgrp"}, Family: family},
 		sysops.SambaPassword{Name: "smtest", Password: "Pass word 1"},
 		sysops.SambaEnable{Name: "smtest", Enable: false},
 	}

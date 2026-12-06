@@ -10,6 +10,7 @@ import (
 
 	"github.com/LooseCannon0/sharemaster/internal/accounts"
 	"github.com/LooseCannon0/sharemaster/internal/changes"
+	"github.com/LooseCannon0/sharemaster/internal/services"
 	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
 
@@ -87,7 +88,7 @@ func (m *Model) linuxAccount(name string) string {
 
 func (m *Model) renderUsers(w, h int, focused bool) string {
 	if !m.sambaInstalled() {
-		return m.notInstalled("Samba users", "samba", w, focused)
+		return m.notInstalled("Samba users", services.Samba, w, focused)
 	}
 	rows := m.userRows()
 	nameW := max(8, (w-2-14-9-9-3)*2/3)
@@ -109,7 +110,7 @@ func (m *Model) renderUsers(w, h int, focused bool) string {
 
 func (m *Model) usersKey(key string) tea.Cmd {
 	if !m.sambaInstalled() {
-		return m.notInstalledKey(key, "samba")
+		return m.notInstalledKey(key, services.Samba)
 	}
 	rows := m.userRows()
 	switch key {

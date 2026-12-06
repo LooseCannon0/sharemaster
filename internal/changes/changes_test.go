@@ -11,6 +11,7 @@ import (
 	"github.com/LooseCannon0/sharemaster/internal/backup"
 	"github.com/LooseCannon0/sharemaster/internal/devdata"
 	"github.com/LooseCannon0/sharemaster/internal/exports"
+	"github.com/LooseCannon0/sharemaster/internal/platform"
 	"github.com/LooseCannon0/sharemaster/internal/sambaconf"
 	"github.com/LooseCannon0/sharemaster/internal/sysops"
 )
@@ -21,9 +22,11 @@ type fixture struct {
 	stock map[string]string
 }
 
-func setup(t *testing.T) *fixture {
+func setup(t *testing.T) *fixture { return setupRelease(t, devdata.Ubuntu24) }
+
+func setupRelease(t *testing.T, release string) *fixture {
 	t.Helper()
-	etc, err := devdata.Install(t.TempDir())
+	etc, err := devdata.Install(t.TempDir(), release)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,6 +34,7 @@ func setup(t *testing.T) *fixture {
 	f := &fixture{
 		rec: rec,
 		env: Env{
+			Family:   devdata.Family(release),
 			Paths:    PathsUnder(etc),
 			Run:      rec,
 			Testparm: func(string) error { return nil },
@@ -160,6 +164,109 @@ func TestApplySuccess(t *testing.T) {
 		if f.read(t, b) != f.stock[p] {
 			t.Errorf("backup %s does not hold the old content", b)
 		}
+	}
+}
+
+// On Alpine the account is made with busybox, services are reloaded with
+// OpenRC, and nfs.conf (which Alpine does not ship) is created.
+func TestApplyAlpine(t *testing.T) {
+	f := setupRelease(t, devdata.Alpine)
+	var q Queue
+	q.Add(Change{
+		Summary: "Add Samba share [media]",
+		Edit: func(c *Configs) error {
+			return c.Samba.PutShare("", sambaconf.Share{Name: "media", Path: "/srv/media", Browseable: true, ValidUsers: "alice"})
+		},
+		Actions: []sysops.Action{sysops.CreateUser{Name: "alice", UID: 1001, Family: platform.Alpine}},
+	})
+	addExport(&q, "/srv/media", "rw", "sync", "no_subtree_check")
+	q.Add(Change{Summary: "NFSv3 off", Edit: func(c *Configs) error { return c.NFS.SetVersions(false, true) }})
+
+	plan, _ := BuildPlan(&q, f.env)
+	if len(plan.Files) != 3 || !plan.Files[2].New || plan.Files[0].New {
+		t.Fatalf("files: %+v", plan.Files)
+	}
+	res := Apply(plan, f.env)
+	if res.Failed {
+		t.Fatalf("apply failed: %+v", res.Steps)
+	}
+	want := []string{
+		"addgroup -g 1001 -- alice",
+		"adduser -D -H -s /sbin/nologin -u 1001 -G alice -- alice",
+		"rc-service --ifstarted samba reload",
+		"rc-service nfs status", // the recorder says it is running
+		"rc-service nfs stop",
+		"rc-service --ifstarted rpc.statd restart",
+		"rc-service nfs start",
+		"exportfs -ra",
+	}
+	if got := f.rec.Commands(); !slices.Equal(got, want) {
+		t.Fatalf("commands:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	info, err := os.Stat(f.env.Paths.NFSConf)
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("nfs.conf: %v %v", info, err)
+	}
+	if got := f.read(t, f.env.Paths.NFSConf); got != "[nfsd]\nvers3=n\nvers4=y\n" {
+		t.Fatalf("nfs.conf:\n%s", got)
+	}
+	if bs, _ := backup.List(f.env.Paths.NFSConf); len(bs) != 0 {
+		t.Errorf("a new file has nothing to back up: %v", bs)
+	}
+}
+
+func TestAlpineNFSStoppedIsNotStarted(t *testing.T) {
+	f := setupRelease(t, devdata.Alpine)
+	f.rec.Fail = func(c sysops.Call) error {
+		if c.String() == "rc-service nfs status" {
+			return errors.New("exit status 3")
+		}
+		return nil
+	}
+	var q Queue
+	q.Add(Change{Summary: "NFSv3 off", Edit: func(c *Configs) error { return c.NFS.SetVersions(false, true) }})
+	plan, _ := BuildPlan(&q, f.env)
+	if res := Apply(plan, f.env); res.Failed {
+		t.Fatalf("apply failed: %+v", res.Steps)
+	}
+	want := []string{"rc-service nfs status", "rc-service --ifstarted rpc.statd restart", "exportfs -ra"}
+	if got := f.rec.Commands(); !slices.Equal(got, want) {
+		t.Fatalf("commands: %q", got)
+	}
+}
+
+func TestNewFileRemovedOnRollback(t *testing.T) {
+	f := setupRelease(t, devdata.Alpine)
+	f.rec.Fail = func(c sysops.Call) error {
+		if c.Name == "exportfs" {
+			return errors.New("exportfs: failed")
+		}
+		return nil
+	}
+	var q Queue
+	q.Add(Change{Summary: "NFSv3 off", Edit: func(c *Configs) error { return c.NFS.SetVersions(false, true) }})
+	plan, _ := BuildPlan(&q, f.env)
+	res := Apply(plan, f.env)
+	if !res.Failed || !res.RolledBack {
+		t.Fatalf("expected rollback: %+v", res.Steps)
+	}
+	if _, err := os.Stat(f.env.Paths.NFSConf); !os.IsNotExist(err) {
+		t.Fatalf("nfs.conf should be gone again: %v", err)
+	}
+}
+
+func TestNewFileCreatedMeanwhileIsStale(t *testing.T) {
+	f := setupRelease(t, devdata.Alpine)
+	var q Queue
+	q.Add(Change{Summary: "NFSv3 off", Edit: func(c *Configs) error { return c.NFS.SetVersions(false, true) }})
+	plan, _ := BuildPlan(&q, f.env)
+	os.WriteFile(f.env.Paths.NFSConf, []byte("[nfsd]\nthreads=16\n"), 0o644)
+	res := Apply(plan, f.env)
+	if !res.Failed || !errors.Is(res.Steps[len(res.Steps)-1].Err, ErrStale) {
+		t.Fatalf("expected stale: %+v", res.Steps)
+	}
+	if f.read(t, f.env.Paths.NFSConf) != "[nfsd]\nthreads=16\n" {
+		t.Fatal("someone else's nfs.conf was overwritten")
 	}
 }
 
